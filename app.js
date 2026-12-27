@@ -2,6 +2,12 @@ import { THORAX_VERT, THORAX_FRAG } from "./src/shaders.js";
 import { evaluateCardiacCycle, evaluateBreathCycle, EcgStripRenderer } from "./src/physiology.js";
 import { TorsoStabilizer } from "./src/stabilizer.js";
 import { GuideCaptureController } from "./src/guide_capture.js";
+import {
+  getProtocolSpec,
+  getOrderedLeadsForProtocol,
+  getClinicalLeadGuidance,
+  evaluateCaptureReadiness,
+} from "./src/placement.js";
 
 const $ = id => document.getElementById(id);
 
@@ -27,26 +33,29 @@ const POSE_EDGES = [
 // ------------------------------ State & Persistence ------------------------------
 const DEFAULTS = {
   heart: true,
-  lungs: true,
+  lungs: false,
   ribcage: true,
   spine: false,
   outline: true,
   labels: false,
   ecg: true,
   ecgLabels: true,
-  ecgStrip: true,
-  stabilize: true,     // 1-Euro landmark stabilizer + handheld anti-shake
-  smooth: 1.0,         // Stabilizer strength (0.4 .. 1.6)
-  leads: "8",          // "8" (V1-V6 + RA, LA) | "10" (+ RL, LL)
-  colorStd: "aha",     // "aha" | "iec"
-  activeLead: null,    // null = show all, or electrode id e.g. "V4"
-  style: "xray",       // "xray" | "solid"
-  posture: "standing", // "standing" | "supine"
-  camera: "user",      // "user" (Front Mirror) | "environment" (Rear Scan)
+  ecgStrip: false,      // Off by default so simulated ECG never confuses real bedside prep
+  verifyOnly: false,    // Hide 3D organ fill so stuck pads are clearly visible through target rings
+  stabilize: true,      // 1-Euro landmark stabilizer + handheld anti-shake
+  autoCapture: false,   // Auto-capture once torso, angle, and steadiness all lock for 1.5s
+  smooth: 1.0,          // Stabilizer strength (0.4 .. 1.6)
+  ecgMode: "12-std",    // "12-std" (6 chest + distal limbs) | "10-torso" (Mason-Likar) | "8-torso"
+  sex: "male",          // "male" | "female" (adjusts anthropometrics + inframammary V4-V6 cue)
+  colorStd: "aha",      // "aha" | "iec"
+  activeLead: null,     // null = show all, or electrode id e.g. "V4"
+  style: "xray",        // "xray" | "solid"
+  posture: "supine",    // "supine" (Lying Flat default for ECG) | "standing"
+  camera: "environment",// "environment" (Rear Patient Scan default) | "user" (Front Mirror)
   bpm: 72,
   rpm: 14,
   bright: 1.05,
-  real: 0.18,
+  real: 0.45,
   feather: 0.24,
   reveal: "whole",
   cut: 0.5,
@@ -63,12 +72,12 @@ const DEFAULTS = {
 
 let S = Object.assign({}, DEFAULTS);
 try {
-  const saved = JSON.parse(localStorage.getItem("cardio_xray_settings_v1") || "{}");
+  const saved = JSON.parse(localStorage.getItem("cardio_xray_settings_v2") || "{}");
   Object.assign(S, saved);
 } catch { /* ignore storage errors */ }
 
 function saveSettings() {
-  try { localStorage.setItem("cardio_xray_settings_v1", JSON.stringify(S)); } catch { /* ignore */ }
+  try { localStorage.setItem("cardio_xray_settings_v2", JSON.stringify(S)); } catch { /* ignore */ }
 }
 
 // ------------------------------ App Runtime State ------------------------------
@@ -87,12 +96,13 @@ let W = 800, H = 600;
 let mode = "idle"; // "idle" | "demo" | "live" | "photo"
 let sessionToken = 0;
 let activeStream = null;
+let actualCameraFacing = null; // "user" | "environment" | null (from track.getSettings)
 let rafId = 0;
 let poseTracker = null;
 let handTracker = null;
 let handLoading = false;
 
-// Stabilization, Freeze Frame & Measurable Guide Capture
+// Stabilization, Freeze Frame, Auto-Capture & Measurable Guide Capture
 const stabilizer = new TorsoStabilizer();
 stabilizer.initFilters(S.smooth || 1.0);
 let guideCapture = null;
@@ -100,6 +110,9 @@ let isFrozen = false;
 let frozenPose = null;
 let lastPoseLms = null;
 let lastWorldLms = null;
+let autoCaptureReadySince = 0;
+let autoCaptureFired = false;
+let photoPoseDirty = true;
 
 // Cardiac & respiratory clock
 let cardiacPhase = 0;
@@ -161,7 +174,9 @@ function setStatus(text, level = "") {
 }
 
 function isMirrored() {
-  return mode === "live" && Boolean(activeStream) && S.camera === "user";
+  if (mode !== "live" || !activeStream) return false;
+  const effectiveFacing = actualCameraFacing || S.camera;
+  return effectiveFacing === "user";
 }
 
 function updateStageMirrorAttr() {
@@ -183,7 +198,7 @@ function applyStageAntiShake(active) {
   }
 }
 
-function updateCaptureAndStabilityUI() {
+function updateCaptureAndStabilityUI(nowMs = performance.now()) {
   const canCapture = Boolean(
     torsoGroup && torsoGroup.visible && (mode === "demo" || ((mode === "live" || mode === "photo") && torso.found))
   );
@@ -192,11 +207,85 @@ function updateCaptureAndStabilityUI() {
   if (btnCapTop) btnCapTop.disabled = !canCapture;
   if (btnCapRail) btnCapRail.disabled = !canCapture;
 
+  const dock = $("stageBottomDock");
+  if (dock) dock.hidden = mode === "idle";
+
   const btnFreeze = $("btnFreeze");
   if (btnFreeze) {
     btnFreeze.hidden = mode !== "live";
     btnFreeze.setAttribute("aria-pressed", String(isFrozen));
     btnFreeze.textContent = isFrozen ? "Resume" : "Freeze";
+  }
+
+  const btnAuto = $("btnAutoCapture");
+  if (btnAuto) {
+    btnAuto.hidden = mode !== "live";
+    btnAuto.setAttribute("aria-pressed", String(!!S.autoCapture));
+  }
+
+  const btnVerify = $("btnVerifyMode");
+  if (btnVerify) {
+    btnVerify.hidden = mode === "idle" || mode === "demo";
+    btnVerify.setAttribute("aria-pressed", String(!!S.verifyOnly));
+    btnVerify.textContent = S.verifyOnly ? "Verify: ON" : "Verify Pads";
+  }
+
+  // Live capture-readiness bar & 1.5s auto-capture countdown
+  const rBar = $("readinessBar");
+  const cdBadge = $("captureCountdown");
+  const capDlg = $("captureModal");
+  const modalOpen = Boolean(capDlg && capDlg.open);
+
+  if (rBar) {
+    const showReadiness = mode === "live" && !isFrozen;
+    rBar.hidden = !showReadiness;
+    if (showReadiness) {
+      const readiness = evaluateCaptureReadiness({
+        found: torso.found,
+        yawDeg: torso.yawDeg,
+        pitchDeg: torso.pitchDeg,
+        stability: stabilizer.stability,
+        stabilizeEnabled: S.stabilize,
+        distanceCm: torso.pos ? -torso.pos.z : 80,
+      });
+
+      const setPill = (id, chk) => {
+        const el = $(id);
+        if (!el) return;
+        el.textContent = chk.label;
+        el.className = "ready-pill" + (chk.ok ? " ok" : "");
+      };
+      setPill("chkReadyFrame", readiness.checks.framing);
+      setPill("chkReadyAngle", readiness.checks.angle);
+      setPill("chkReadySteady", readiness.checks.steady);
+
+      if (btnCapTop) btnCapTop.classList.toggle("is-ready", readiness.ready);
+
+      // Optional hands-free auto-capture countdown once all 3 checks stay green for 1.5s
+      if (S.autoCapture && readiness.ready && canCapture && !modalOpen && !autoCaptureFired) {
+        if (!autoCaptureReadySince) autoCaptureReadySince = nowMs;
+        const elapsed = nowMs - autoCaptureReadySince;
+        const remainSec = Math.max(0, (1500 - elapsed) / 1000);
+        if (cdBadge) {
+          cdBadge.hidden = false;
+          cdBadge.textContent = `${remainSec.toFixed(1)}s`;
+        }
+        if (elapsed >= 1500) {
+          autoCaptureFired = true;
+          autoCaptureReadySince = 0;
+          if (cdBadge) cdBadge.hidden = true;
+          openCaptureGuide();
+        }
+      } else {
+        autoCaptureReadySince = 0;
+        if (!readiness.ready) autoCaptureFired = false;
+        if (cdBadge) cdBadge.hidden = true;
+      }
+    } else {
+      autoCaptureReadySince = 0;
+      if (cdBadge) cdBadge.hidden = true;
+      if (btnCapTop) btnCapTop.classList.toggle("is-ready", canCapture && (mode === "photo" || isFrozen));
+    }
   }
 
   if (!stabilityChip) return;
@@ -210,7 +299,6 @@ function updateCaptureAndStabilityUI() {
     stabilityChip.className = "stability-chip locked";
     return;
   }
-  // mode === "live"
   stabilityChip.hidden = false;
   if (isFrozen) {
     stabilityChip.textContent = "Frozen · Ready";
@@ -249,7 +337,7 @@ function mapMediaLandmarksToStage(lms, srcW, srcH) {
 
 function getVisibleLeads() {
   if (!META) return [];
-  return META.ecgLeads.filter(l => S.leads === "10" || l.group === "8");
+  return getOrderedLeadsForProtocol(META.ecgLeads, S.ecgMode);
 }
 
 function getLeadColor(lead) {
@@ -275,19 +363,31 @@ function syncSliderCSS(el) {
 }
 
 // ------------------------------ UI Sync & Bindings ------------------------------
-const LAYER_CHECKS = ["heart", "lungs", "ribcage", "spine", "outline", "labels", "ecg", "ecgLabels", "ecgStrip", "stabilize"];
+const LAYER_CHECKS = [
+  "heart", "lungs", "ribcage", "spine", "outline", "labels",
+  "ecg", "ecgLabels", "ecgStrip", "verifyOnly", "stabilize", "autoCapture",
+];
 const SLIDER_KEYS = ["smooth", "bpm", "rpm", "bright", "real", "feather", "cut", "fs", "fw", "fh", "fd", "fx", "fy", "fz", "froll"];
+
+function speakText(text) {
+  try {
+    if (!("speechSynthesis" in window) || !text) return;
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.rate = 0.98;
+    window.speechSynthesis.speak(u);
+  } catch { /* ignore speech errors */ }
+}
 
 function renderLeadPills() {
   const grid = $("leadGrid");
-  if (!META) return;
+  if (!META || !grid) return;
   const visible = getVisibleLeads();
-  // Reset active lead if switching from 10-lead back to 8-lead while RL/LL was focused
   if (S.activeLead && !visible.some(l => l.id === S.activeLead)) {
     S.activeLead = null;
   }
   grid.innerHTML = "";
-  for (const lead of visible) {
+  visible.forEach((lead, idx) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "lead-pill";
@@ -297,7 +397,7 @@ function renderLeadPills() {
     dot.className = "dot-lead";
     dot.style.background = getLeadColor(lead);
     dot.setAttribute("aria-hidden", "true");
-    const txt = document.createTextNode(getLeadCode(lead));
+    const txt = document.createTextNode(`${idx + 1}·${getLeadCode(lead)}`);
     btn.append(dot, txt);
     btn.addEventListener("click", () => {
       S.activeLead = S.activeLead === lead.id ? null : lead.id;
@@ -305,39 +405,68 @@ function renderLeadPills() {
       syncUI();
     });
     grid.appendChild(btn);
-  }
+  });
 }
 
 function syncLeadGuide() {
   const visible = getVisibleLeads();
-  const active = visible.find(l => l.id === S.activeLead) || null;
+  const proto = getProtocolSpec(S.ecgMode);
+  const activeIdx = visible.findIndex(l => l.id === S.activeLead);
+  const active = activeIdx >= 0 ? visible[activeIdx] : null;
   const hud = $("activeLeadHud");
 
+  const limbNote = $("railLimbNote");
+  if (limbNote) {
+    limbNote.textContent = S.colorStd === "iec" ? proto.limbSummaryIec : proto.limbSummaryAha;
+    limbNote.className = "limb-protocol-note" + (proto.limbMode === "distal" ? " distal" : " torso");
+  }
+
+  const femEl = $("guideFemaleNote");
+  const cautEl = $("guideCaution");
+
   if (active) {
-    const code = getLeadCode(active);
-    const alt = S.colorStd === "iec" ? `AHA: ${active.id}` : `IEC: ${active.iec}`;
+    const g = getClinicalLeadGuidance(active, { sex: S.sex, colorStd: S.colorStd });
+    const alt = S.colorStd === "iec" ? `AHA: ${g.altCode}` : `IEC: ${g.altCode}`;
     const col = getLeadColor(active);
-    $("guideBadge").textContent = code;
+    $("guideBadge").textContent = `#${activeIdx + 1} ${g.code}`;
     $("guideBadge").style.background = col;
     $("guideBadge").style.color = isLightHex(col) ? "#06111c" : "#ffffff";
     $("guideTitle").textContent = `${active.name.split("—")[1]?.trim() || active.id} (${alt})`;
-    $("guideDesc").textContent = `${active.landmark}. Electrical view: ${active.view}.`;
+    $("guideDesc").textContent = g.palpation;
+
+    if (femEl) {
+      femEl.hidden = !g.femaleNote;
+      if (g.femaleNote) femEl.textContent = `Female Placement: ${g.femaleNote}`;
+    }
+    if (cautEl) {
+      cautEl.hidden = !g.caution;
+      if (g.caution) cautEl.textContent = `Avoid: ${g.caution}`;
+    }
 
     if (mode !== "idle" && S.ecg) {
       hud.hidden = false;
       $("activeLeadSwatch").style.background = col;
-      $("activeLeadTitle").textContent = `${code} (${alt}) — ${active.name.split("—")[1]?.trim() || ""}`;
-      $("activeLeadLandmark").textContent = active.landmark;
+      $("activeLeadTitle").textContent = `#${activeIdx + 1} ${g.code} (${alt}) — ${active.name.split("—")[1]?.trim() || ""}`;
+      $("activeLeadLandmark").textContent = g.femaleNote ? `${active.landmark} · ${g.femaleNote}` : active.landmark;
     } else {
       hud.hidden = true;
     }
   } else {
-    const count = S.leads === "10" ? 10 : 8;
+    const seqStr = visible.map(l => getLeadCode(l)).join(" → ");
     $("guideBadge").textContent = "ALL";
     $("guideBadge").style.background = "var(--accent)";
     $("guideBadge").style.color = "var(--accent-ink)";
-    $("guideTitle").textContent = `All ${count} ${count === 10 ? "12-Lead" : "Torso"} Electrodes Visible`;
-    $("guideDesc").textContent = "Select any electrode above—or click a marker on the chest—to isolate its exact intercostal landmark.";
+    $("guideTitle").textContent = `Bedside Sequence: ${seqStr || "V1 → V2 → V4 → V3 → V6 → V5"}`;
+    $("guideDesc").textContent = "Select any electrode above—or click a marker on the chest—for exact Angle of Louis rib-counting & palpation steps.";
+    if (femEl) {
+      if (S.sex === "female") {
+        femEl.hidden = false;
+        femEl.textContent = "Female Patient Mode: Place V4–V6 on the chest wall in the inframammary crease (under left breast), never over breast tissue.";
+      } else {
+        femEl.hidden = true;
+      }
+    }
+    if (cautEl) cautEl.hidden = true;
     hud.hidden = true;
   }
 }
@@ -367,13 +496,16 @@ function syncUI() {
 
   // Segmented buttons
   for (const b of document.querySelectorAll("[data-style]")) b.setAttribute("aria-pressed", String(b.dataset.style === S.style));
-  for (const b of document.querySelectorAll("[data-leads]")) b.setAttribute("aria-pressed", String(b.dataset.leads === S.leads));
+  for (const b of document.querySelectorAll("[data-ecgmode]")) b.setAttribute("aria-pressed", String(b.dataset.ecgmode === S.ecgMode));
+  for (const b of document.querySelectorAll("[data-sex]")) b.setAttribute("aria-pressed", String(b.dataset.sex === S.sex));
   for (const b of document.querySelectorAll("[data-std]")) b.setAttribute("aria-pressed", String(b.dataset.std === S.colorStd));
   for (const b of document.querySelectorAll("[data-posture]")) b.setAttribute("aria-pressed", String(b.dataset.posture === S.posture));
   for (const b of document.querySelectorAll("[data-cam]")) b.setAttribute("aria-pressed", String(b.dataset.cam === S.camera));
 
-  $("leadCountBadge").textContent = S.leads === "10" ? "10 Leads" : "8 Leads";
-  $("camLabel").textContent = S.camera === "user" ? "Front (Mirror)" : "Rear (Patient)";
+  const proto = getProtocolSpec(S.ecgMode);
+  $("leadCountBadge").textContent = proto.badge;
+  const effFacing = (mode === "live" && actualCameraFacing) ? actualCameraFacing : S.camera;
+  $("camLabel").textContent = effFacing === "user" ? "Front (Mirror)" : "Rear (Patient)";
   $("bpmDisplay").textContent = String(Math.round(S.bpm));
   $("reveal").value = S.reveal;
   $("showdata").checked = S.showdata;
@@ -387,6 +519,7 @@ function syncUI() {
   if (smoothSlider) smoothSlider.disabled = !S.stabilize;
   if (!S.stabilize) applyStageAntiShake(false);
 
+  photoPoseDirty = true;
   updateStageMirrorAttr();
   updateCaptureAndStabilityUI();
   renderLeadPills();
@@ -404,6 +537,10 @@ function bindEvents() {
       if (k === "stabilize") {
         stabilizer.reset();
         if (!S.stabilize) applyStageAntiShake(false);
+      }
+      if (k === "autoCapture") {
+        autoCaptureReadySince = 0;
+        autoCaptureFired = false;
       }
       saveSettings();
       syncUI();
@@ -425,8 +562,12 @@ function bindEvents() {
     b.addEventListener("click", () => { S.style = b.dataset.style; saveSettings(); syncUI(); });
   }
 
-  for (const b of document.querySelectorAll("[data-leads]")) {
-    b.addEventListener("click", () => { S.leads = b.dataset.leads; saveSettings(); syncUI(); });
+  for (const b of document.querySelectorAll("[data-ecgmode]")) {
+    b.addEventListener("click", () => { S.ecgMode = b.dataset.ecgmode; saveSettings(); syncUI(); });
+  }
+
+  for (const b of document.querySelectorAll("[data-sex]")) {
+    b.addEventListener("click", () => { S.sex = b.dataset.sex; saveSettings(); syncUI(); });
   }
 
   for (const b of document.querySelectorAll("[data-std]")) {
@@ -464,6 +605,42 @@ function bindEvents() {
   $("btnCaptureGuide").addEventListener("click", () => openCaptureGuide());
   $("btnCaptureRail").addEventListener("click", () => openCaptureGuide());
 
+  const btnAuto = $("btnAutoCapture");
+  if (btnAuto) {
+    btnAuto.addEventListener("click", () => {
+      S.autoCapture = !S.autoCapture;
+      autoCaptureReadySince = 0;
+      autoCaptureFired = false;
+      saveSettings();
+      syncUI();
+    });
+  }
+
+  const btnVerify = $("btnVerifyMode");
+  if (btnVerify) {
+    btnVerify.addEventListener("click", () => {
+      S.verifyOnly = !S.verifyOnly;
+      saveSettings();
+      syncUI();
+    });
+  }
+
+  const btnSpeak = $("btnSpeakLeadRail");
+  if (btnSpeak) {
+    btnSpeak.addEventListener("click", () => {
+      const visible = getVisibleLeads();
+      const active = visible.find(l => l.id === S.activeLead) || visible[0];
+      if (!active) return;
+      if (!S.activeLead) {
+        S.activeLead = active.id;
+        saveSettings();
+        syncUI();
+      }
+      const g = getClinicalLeadGuidance(active, { sex: S.sex, colorStd: S.colorStd });
+      if (g) speakText(g.voiceText);
+    });
+  }
+
   const fsBtn = $("btnFullscreen");
   if (fsBtn) {
     if (!document.fullscreenEnabled && !stage.requestFullscreen) {
@@ -496,10 +673,11 @@ function bindEvents() {
   for (const b of document.querySelectorAll("[data-preset]")) {
     b.addEventListener("click", () => {
       const p = b.dataset.preset;
-      if (p === "cardio") {
-        S.heart = true; S.lungs = true; S.ribcage = true; S.spine = false; S.outline = true; S.ecg = true; S.ecgLabels = true;
-      } else if (p === "heart") {
+      S.verifyOnly = false;
+      if (p === "bedside") {
         S.heart = true; S.lungs = false; S.ribcage = true; S.spine = false; S.outline = true; S.ecg = true; S.ecgLabels = true;
+      } else if (p === "cardio") {
+        S.heart = true; S.lungs = true; S.ribcage = true; S.spine = false; S.outline = true; S.ecg = true; S.ecgLabels = true;
       } else if (p === "lungs") {
         S.heart = false; S.lungs = true; S.ribcage = true; S.spine = false; S.outline = true; S.ecg = false;
       } else if (p === "all") {
@@ -672,7 +850,7 @@ async function ensureEngineReady() {
         // Clear cached promise so subsequent retries succeed instead of re-throwing stale errors
         assetsPromise = null;
         if (location.protocol === "file:") {
-          throw new Error("Browser blocked local file fetches over file://. Serve this folder over HTTP or open cardio-xray-standalone.html.");
+          throw new Error("Browser blocked local file fetches over file://. Serve this folder over HTTP (e.g. python3 -m http.server 8181).");
         }
         throw err;
       }
@@ -890,6 +1068,7 @@ function resize() {
   const r = stage.getBoundingClientRect();
   W = Math.max(2, Math.round(r.width));
   H = Math.max(2, Math.round(r.height));
+  photoPoseDirty = true;
   if (renderer) {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(W, H, false);
@@ -929,11 +1108,12 @@ function applyFrameUniforms(phys, breath, nowSec) {
 
   const activeHeavy = (S.heart ? 1 : 0) + (S.lungs ? 1 : 0) + (S.ribcage ? 1 : 0) + (S.spine ? 0.4 : 0);
   const share = 1 / (0.48 + 0.48 * Math.max(1, activeHeavy));
+  const hideOrgans = Boolean(S.verifyOnly && (mode === "live" || mode === "photo"));
 
   for (const k in meshes) {
     const { mesh, layer } = meshes[k];
     const u = mesh.material.uniforms;
-    mesh.visible = layer === "veil" ? (mode === "live" || mode === "photo") : !!S[layer];
+    mesh.visible = hideOrgans ? false : (layer === "veil" ? (mode === "live" || mode === "photo") : !!S[layer]);
     u.uGain.value = (S.style === "solid" && layer !== "outline")
       ? Math.min(1.3, 0.62 + 0.42 * S.bright)
       : S.bright * (XRAY_GAIN[k] || 1) * (layer === "outline" ? 1 : share);
@@ -949,32 +1129,32 @@ function applyFrameUniforms(phys, breath, nowSec) {
   }
 
   // Update 3D ECG pads (visibility, breathing chest wall lift, active target halo)
-  ecgGroup.visible = S.ecg && torsoGroup.visible;
-  if (ecgGroup.visible) {
+  const allowedIds = new Set(getProtocolSpec(S.ecgMode).order);
+  ecgGroup.visible = S.ecg && torsoGroup.visible && !hideOrgans;
+  for (const obj of ecgObjects) {
+    const inSet = allowedIds.has(obj.lead.id);
+    const clipped = clipOn && (cx * obj.basePos.x + cy * obj.basePos.y < cw);
+    obj.holder.visible = inSet && !clipped;
+    if (!obj.holder.visible) continue;
+
+    // Ride chest wall slightly during inspiration for thoracic pads
+    const chestFactor = obj.basePos.y > -12 ? 1 : 0.25;
+    obj.holder.position.copy(obj.basePos).addScaledVector(obj.norm, breath * 0.42 * chestFactor);
+
+    if (!ecgGroup.visible) continue;
     const pulseWave = 0.5 + 0.5 * Math.sin(nowSec * 5.2);
-    for (const obj of ecgObjects) {
-      const inSet = S.leads === "10" || obj.lead.group === "8";
-      const clipped = clipOn && (cx * obj.basePos.x + cy * obj.basePos.y < cw);
-      obj.holder.visible = inSet && !clipped;
-      if (!obj.holder.visible) continue;
+    const isActive = S.activeLead === obj.lead.id;
+    const dimmed = S.activeLead !== null && !isActive;
+    const op = dimmed ? 0.28 : 0.96;
+    obj.padMat.opacity = op;
+    obj.ringMat.opacity = op;
+    obj.studMat.opacity = op;
 
-      // Ride chest wall slightly during inspiration for thoracic pads
-      const chestFactor = obj.basePos.y > -12 ? 1 : 0.25;
-      obj.holder.position.copy(obj.basePos).addScaledVector(obj.norm, breath * 0.42 * chestFactor);
-
-      const isActive = S.activeLead === obj.lead.id;
-      const dimmed = S.activeLead !== null && !isActive;
-      const op = dimmed ? 0.28 : 0.96;
-      obj.padMat.opacity = op;
-      obj.ringMat.opacity = op;
-      obj.studMat.opacity = op;
-
-      const s = isActive ? (1.22 + 0.14 * pulseWave) : 1.0;
-      obj.holder.scale.setScalar(s);
-      obj.haloMat.opacity = isActive ? (0.35 + 0.55 * (1 - pulseWave)) : 0;
-      const hs = 1.0 + 0.55 * pulseWave;
-      obj.halo.scale.set(hs, hs, hs);
-    }
+    const s = isActive ? (1.22 + 0.14 * pulseWave) : 1.0;
+    obj.holder.scale.setScalar(s);
+    obj.haloMat.opacity = isActive ? (0.35 + 0.55 * (1 - pulseWave)) : 0;
+    const hs = 1.0 + 0.55 * pulseWave;
+    obj.halo.scale.set(hs, hs, hs);
   }
 }
 
@@ -1305,6 +1485,43 @@ function drawEcgBadges(g, lens, nowMs) {
     g.save();
     g.globalAlpha = alpha;
 
+    // In Verify Pads mode, draw an open target crosshair ring right at the skin anchor
+    // so the operator can visually inspect real stuck electrodes inside the ring.
+    if (S.verifyOnly && (mode === "live" || mode === "photo")) {
+      const targetR = it.active ? 16 : 13;
+      g.strokeStyle = col;
+      g.lineWidth = it.active ? 2.6 : 2.0;
+      g.beginPath();
+      g.arc(it.ax, it.ay, targetR, 0, Math.PI * 2);
+      g.moveTo(it.ax - targetR - 5, it.ay);
+      g.lineTo(it.ax - targetR + 4, it.ay);
+      g.moveTo(it.ax + targetR - 4, it.ay);
+      g.lineTo(it.ax + targetR + 5, it.ay);
+      g.moveTo(it.ax, it.ay - targetR - 5);
+      g.lineTo(it.ax, it.ay - targetR + 4);
+      g.moveTo(it.ax, it.ay + targetR - 4);
+      g.lineTo(it.ax, it.ay + targetR + 5);
+      g.stroke();
+
+      // Compact floating label tag offset slightly above the ring
+      const ly = it.ay - targetR - 11;
+      g.font = `700 10.5px "JetBrains Mono", ui-monospace, monospace`;
+      const tw = g.measureText(code).width + 10;
+      g.fillStyle = "rgba(6, 11, 19, 0.88)";
+      g.fillRect(it.ax - tw * 0.5, ly - 8, tw, 16);
+      g.strokeStyle = col;
+      g.lineWidth = 1.4;
+      g.strokeRect(it.ax - tw * 0.5, ly - 8, tw, 16);
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillStyle = "#f8fafc";
+      g.fillText(code, it.ax, ly + 0.5);
+      g.restore();
+
+      projectedLeads.push({ id: it.lead.id, x: it.ax, y: it.ay, r: targetR + 6 });
+      continue;
+    }
+
     // Leader line if repelled from exact 3D anchor
     if (Math.hypot(it.bx - it.ax, it.by - it.ay) > 5) {
       g.strokeStyle = col;
@@ -1513,11 +1730,13 @@ function renderSceneFrame(nowMs, poseLms, handPts) {
 function updateTelemetryBox(handPts) {
   const code = $("telemetry").firstElementChild;
   if (!code) return;
+  const proto = getProtocolSpec(S.ecgMode);
+  const effFacing = (mode === "live" && actualCameraFacing) ? actualCameraFacing : S.camera;
   const rows = [
-    ["mode", mode === "demo" ? "Interactive 3D Demo" : mode === "photo" ? "Photo · MediaPipe Scan" : `Live (${S.camera === "user" ? "Front" : "Rear"})`],
+    ["mode", mode === "demo" ? "3D Practice Demo" : mode === "photo" ? "Photo · MediaPipe Scan" : `Live (${effFacing === "user" ? "Front Mirror" : "Rear Patient"})`],
     ["posture", S.posture === "supine" ? "Lying Flat (Supine)" : "Standing / Sitting"],
-    ["ecg set", `${S.leads}-lead (${S.colorStd.toUpperCase()})${S.activeLead ? " · focus " + S.activeLead : ""}`],
-    ["vitals", `${Math.round(S.bpm)} BPM · ${Math.round(S.rpm)} RPM`],
+    ["protocol", `${proto.badge} (${S.colorStd.toUpperCase()}) · ${S.sex === "female" ? "Female" : "Male"}${S.activeLead ? " · " + S.activeLead : ""}`],
+    ["overlay", S.verifyOnly ? "Verify Pads Only" : (S.style === "solid" ? "Solid Anatomy" : "X-Ray Anatomy")],
   ];
   if (mode === "live" || mode === "photo") {
     if (torso.found) {
@@ -1525,7 +1744,7 @@ function updateTelemetryBox(handPts) {
         ["tracking", torso.hipsVisible ? "Full torso (shoulders + hips)" : "Upper body (shoulders)"],
         ["stability", mode === "photo" ? "100% (Static Photo)" : isFrozen ? "Frozen Frame" : S.stabilize ? `${Math.round(stabilizer.stability * 100)}% (${stabilizer.isLocked ? "Locked" : "Settling"})` : "Off (Raw)"],
         ["distance", `${Math.round(-torso.pos.z)} cm (est.)`],
-        ["roll / yaw", `${Math.round(torso.rollDeg)}° / ${Math.round(torso.yawDeg)}°`],
+        ["yaw / pitch", `${Math.round(torso.yawDeg)}° / ${Math.round(torso.pitchDeg)}° (roll ${Math.round(torso.rollDeg)}°)`],
         ["screen fit", `scale ${torso.fitS.toFixed(2)}, Y-ratio ${torso.autoScaleY.toFixed(2)}`]
       );
     } else {
@@ -1553,6 +1772,7 @@ function initGuideCapture() {
     toolHintEl: $("captureToolHint"),
     printImg: $("printSheetImg"),
     calModeEl: $("capCalMode"),
+    sexEl: $("capSexSelect"),
     heightRow: $("capHeightRow"),
     heightInput: $("capHeightInput"),
     shoulderRow: $("capShoulderRow"),
@@ -1564,11 +1784,28 @@ function initGuideCapture() {
     chkGuides: $("capShowGuides"),
     chkScaleBar: $("capShowScaleBar"),
     chkFlip: $("capFlipH"),
+    chkLightPrint: $("capLightPrint"),
+    btnToolAnchor: $("btnToolAnchor"),
     btnToolMeasure: $("btnToolMeasure"),
     btnToolCalib: $("btnToolCalib"),
+    btnResetAnchors: $("btnResetAnchors"),
     btnClearRuler: $("btnClearRuler"),
+    stepCardEl: $("capStepCard"),
+    stepProgressEl: $("capStepProgress"),
+    stepBadgeEl: $("capStepBadge"),
+    stepTitleEl: $("capStepTitle"),
+    stepMetricsEl: $("capStepMetrics"),
+    stepPalpationEl: $("capStepPalpation"),
+    stepFemaleNoteEl: $("capStepFemaleNote"),
+    stepCautionEl: $("capStepCaution"),
+    btnStepPrev: $("btnStepPrev"),
+    btnStepPlaceNext: $("btnStepPlaceNext"),
+    btnStepAll: $("btnStepAll"),
+    btnStepSpeak: $("btnStepSpeak"),
+    limbBannerEl: $("capLimbBanner"),
     btnDownloadPng: $("btnDownloadGuidePng"),
     btnPrintPdf: $("btnPrintGuide"),
+    btnVerifyOverlay: $("btnVerifyOverlay"),
     btnClose: $("btnCaptureClose"),
     btnCloseFoot: $("btnCaptureCloseFoot"),
   });
@@ -1583,9 +1820,11 @@ function toggleFreeze(forceState) {
     video.pause();
     frozenPose = lastPoseLms ? { lms: lastPoseLms, worldLms: lastWorldLms } : null;
     applyStageAntiShake(false);
-    setStatus("Feed frozen — fine-tune chest fit or click Capture ECG Guide.", "ok");
+    setStatus("Feed frozen — tap Capture Placement Guide to anchor sternum & measure.", "ok");
   } else {
     frozenPose = null;
+    autoCaptureReadySince = 0;
+    autoCaptureFired = false;
     stabilizer.reset();
     video.play().catch(() => {});
     setStatus("Live camera resumed — stabilizing torso lock…", "ok");
@@ -1608,9 +1847,9 @@ function openCaptureGuide() {
     updateCaptureAndStabilityUI();
   }
 
-  // Ensure scene transform & electrode positions are up to date before snapshot
+  const orderedIds = new Set(getProtocolSpec(S.ecgMode).order);
   const visibleLeads = ecgObjects
-    .filter(obj => S.leads === "10" || obj.lead.group === "8")
+    .filter(obj => orderedIds.has(obj.lead.id))
     .map(obj => ({
       lead: obj.lead,
       code: getLeadCode(obj.lead),
@@ -1620,6 +1859,9 @@ function openCaptureGuide() {
     }));
 
   const prevEcgVis = ecgGroup.visible;
+  const prevMeshVis = {};
+  for (const k in meshes) prevMeshVis[k] = meshes[k].mesh.visible;
+
   try {
     guideCapture.captureAndOpen({
       width: W,
@@ -1630,25 +1872,44 @@ function openCaptureGuide() {
       photoStage,
       glCanvas: $("gl"),
       renderCleanXray: () => {
+        // Ensure subtle ribcage/sternum X-ray renders cleanly into blueprint even if Verify Pads Only was toggled
+        for (const k in meshes) {
+          const { mesh, layer } = meshes[k];
+          mesh.visible = layer === "veil" ? false : (S.verifyOnly ? (layer === "ribcage" || layer === "outline") : !!S[layer]);
+        }
         ecgGroup.visible = false;
         renderer.render(scene, cam);
       },
       projectLocal: arr => projectLocalToHud(tmpN.fromArray(arr)),
       leads: visibleLeads,
-      leadPreset: S.leads,
+      ecgMode: S.ecgMode,
       colorStd: S.colorStd,
       posture: S.posture,
+      sex: S.sex,
       scaleX: S.fs * S.fw,
       scaleY: S.fs * S.fh * (mode === "demo" ? 1 : torso.autoScaleY),
       scaleZ: S.fs * S.fd,
       anchors: META.anchors,
+      onSexChange: nextSex => {
+        S.sex = nextSex;
+        saveSettings();
+        syncUI();
+      },
+      onVerify: () => {
+        S.verifyOnly = true;
+        saveSettings();
+        syncUI();
+        setStatus("Verify Pads Mode active — align stuck electrodes inside the live target rings.", "ok");
+      },
       onClose: () => {
+        autoCaptureReadySince = 0;
         if (autoFreeze && !wasFrozen && mode === "live") {
           toggleFreeze(false);
         }
       },
     });
   } finally {
+    for (const k in meshes) meshes[k].mesh.visible = prevMeshVis[k];
     ecgGroup.visible = prevEcgVis;
     renderer.render(scene, cam);
   }
@@ -1662,6 +1923,7 @@ function stopSession() {
     for (const t of activeStream.getTracks()) t.stop();
     activeStream = null;
   }
+  actualCameraFacing = null;
   if (activeMediaUrl) {
     URL.revokeObjectURL(activeMediaUrl);
     activeMediaUrl = null;
@@ -1672,6 +1934,9 @@ function stopSession() {
   frozenPose = null;
   lastPoseLms = null;
   lastWorldLms = null;
+  autoCaptureReadySince = 0;
+  autoCaptureFired = false;
+  photoPoseDirty = true;
   stabilizer.reset();
   applyStageAntiShake(false);
 
@@ -1689,12 +1954,14 @@ function stopSession() {
   $("hud").getContext("2d").clearRect(0, 0, W, H);
   $("intro").hidden = false;
   $("stageTopbar").hidden = true;
+  if ($("readinessBar")) $("readinessBar").hidden = true;
+  if ($("stageBottomDock")) $("stageBottomDock").hidden = true;
   $("ecgStripCard").hidden = true;
   $("activeLeadHud").hidden = true;
   $("btnStartCamera").disabled = false;
   $("btnStartDemo").disabled = false;
   if ($("btnScanMedia")) $("btnScanMedia").disabled = false;
-  setStatus("Choose Live Camera, 3D Demo, or Scan Photo / Video to begin.");
+  setStatus("Start Patient Camera, scan a chest photo, or open 3D Practice Demo.");
   syncUI();
 }
 
@@ -1711,10 +1978,10 @@ async function startDemoMode() {
     mode = "demo";
     $("intro").hidden = true;
     $("stageTopbar").hidden = false;
-    $("stageModeBadge").textContent = "3D Demo · Drag to Orbit";
+    $("stageModeBadge").textContent = "3D Practice · Drag to Orbit";
     applyDemoPosturePreset();
     orbit.autoSway = true;
-    setStatus("Interactive 3D Demo active — drag chest to orbit 360°, or click Capture ECG Guide.", "ok");
+    setStatus("3D Practice Demo active — drag to inspect leads or tap Capture Placement Guide.", "ok");
     syncUI();
     resize();
 
@@ -1726,7 +1993,6 @@ async function startDemoMode() {
         const swayYaw = orbit.autoSway ? Math.sin(t * 0.42) * 0.24 : 0;
         const rollBase = (S.froll * Math.PI) / 180;
 
-        // Reset projection matrix cleanly in demo mode
         if (baseProj) {
           cam.projectionMatrix.copy(baseProj);
           cam.projectionMatrixInverse.copy(baseProj).invert();
@@ -1743,7 +2009,7 @@ async function startDemoMode() {
         torsoGroup.matrixWorldNeedsUpdate = true;
         if (!torsoGroup.visible) {
           torsoGroup.visible = true;
-          updateCaptureAndStabilityUI();
+          updateCaptureAndStabilityUI(nowMs);
         }
 
         renderSceneFrame(nowMs, null, null);
@@ -1765,7 +2031,6 @@ let poseRunningMode = "VIDEO";
 
 async function loadVisionRuntime() {
   if (visionRuntime) return visionRuntime;
-  // Prefer local vendored MediaPipe runtime & WASM (zero external CDN dependency)
   try {
     const vision = await import(MP_LOCAL_URL + "/vision_bundle.mjs");
     const files = await vision.FilesetResolver.forVisionTasks(MP_LOCAL_URL + "/wasm");
@@ -1797,18 +2062,33 @@ async function loadPoseTracker(targetMode = "VIDEO") {
     minTrackingConfidence: 0.4,
   });
 
+  // Prefer the lighter/faster 5.6 MB model on mobile phones for faster startup & smoother handheld FPS
+  const isMobile = (navigator.maxTouchPoints || 0) > 0 && Math.min(screen.width || 1200, screen.height || 1200) <= 900;
   const candidates = isLocal
-    ? [
-        [POSE_LOCAL_FULL, "GPU"],
-        [POSE_LOCAL_FULL, "CPU"],
-        [POSE_LOCAL_LITE, "GPU"],
-        [POSE_LOCAL_LITE, "CPU"],
-      ]
-    : [
-        [POSE_CDN_FULL, "GPU"],
-        [POSE_CDN_FULL, "CPU"],
-        [POSE_CDN_LITE, "CPU"],
-      ];
+    ? (isMobile
+        ? [
+            [POSE_LOCAL_LITE, "GPU"],
+            [POSE_LOCAL_LITE, "CPU"],
+            [POSE_LOCAL_FULL, "GPU"],
+            [POSE_LOCAL_FULL, "CPU"],
+          ]
+        : [
+            [POSE_LOCAL_FULL, "GPU"],
+            [POSE_LOCAL_FULL, "CPU"],
+            [POSE_LOCAL_LITE, "GPU"],
+            [POSE_LOCAL_LITE, "CPU"],
+          ])
+    : (isMobile
+        ? [
+            [POSE_CDN_LITE, "GPU"],
+            [POSE_CDN_LITE, "CPU"],
+            [POSE_CDN_FULL, "CPU"],
+          ]
+        : [
+            [POSE_CDN_FULL, "GPU"],
+            [POSE_CDN_FULL, "CPU"],
+            [POSE_CDN_LITE, "CPU"],
+          ]);
 
   let lastErr = null;
   for (const [url, delegate] of candidates) {
@@ -1851,7 +2131,7 @@ async function startLiveCamera() {
   let stepName = "camera";
   try {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error("Camera access is unavailable in this browser. Try Interactive 3D Demo or Scan Photo / Video instead.");
+      throw new Error("Camera access is unavailable in this browser. Try 3D Practice Demo or Scan Photo / Video instead.");
     }
     setStatus(`Requesting ${S.camera === "user" ? "front mirror" : "rear patient"} camera…`);
     const constraints = {
@@ -1868,6 +2148,11 @@ async function startLiveCamera() {
       return;
     }
     activeStream = stream;
+    const trackSettings = stream.getVideoTracks()[0]?.getSettings?.() || {};
+    actualCameraFacing = (trackSettings.facingMode === "user" || trackSettings.facingMode === "environment")
+      ? trackSettings.facingMode
+      : null;
+
     video.hidden = false;
     photoStage.hidden = true;
     video.srcObject = activeStream;
@@ -1877,7 +2162,8 @@ async function startLiveCamera() {
     $("intro").hidden = true;
     $("stageTopbar").hidden = false;
     mode = "live";
-    $("stageModeBadge").textContent = S.camera === "user" ? "Live · Mirror" : "Live · Patient Scan";
+    const effFacing = actualCameraFacing || S.camera;
+    $("stageModeBadge").textContent = effFacing === "user" ? "Live · Mirror" : "Live · Patient Scan";
 
     stepName = "3D anatomy engine";
     setStatus("Loading CT-reconstructed thoracic anatomy…");
@@ -1909,7 +2195,7 @@ async function startLiveCamera() {
           updateTorsoFromPose(frozenPose.lms, frozenPose.worldLms, { instant: true });
         }
         applyStageAntiShake(false);
-        updateCaptureAndStabilityUI();
+        updateCaptureAndStabilityUI(nowMs);
         renderSceneFrame(nowMs, frozenPose ? frozenPose.lms : null, null);
         return;
       }
@@ -1949,18 +2235,17 @@ async function startLiveCamera() {
       }
 
       applyStageAntiShake(true);
-      updateCaptureAndStabilityUI();
+      updateCaptureAndStabilityUI(nowMs);
 
-      if (torso.found) {
-        const postureTag = S.posture === "supine" ? "Supine" : "Upright";
-        if (S.stabilize && stabilizer.isLocked) {
-          say(`Stabilized & locked (${postureTag}) · Ready to Capture ECG Guide.`, "ok");
-        } else {
-          say(`Tracking torso (${postureTag}) · hold steady to stabilize…`, "ok");
-        }
-      } else {
-        say("Position shoulders & chest clearly in frame to lock anatomy.", "warn");
-      }
+      const readiness = evaluateCaptureReadiness({
+        found: torso.found,
+        yawDeg: torso.yawDeg,
+        pitchDeg: torso.pitchDeg,
+        stability: stabilizer.stability,
+        stabilizeEnabled: S.stabilize,
+        distanceCm: torso.pos ? -torso.pos.z : 80,
+      });
+      say(readiness.hint, readiness.ready ? "ok" : torso.found ? "" : "warn");
 
       renderSceneFrame(nowMs, poseLms, handPts);
     };
@@ -1972,8 +2257,8 @@ async function startLiveCamera() {
     const msg = err?.message || String(err);
     setStatus(
       denied
-        ? "Camera permission blocked. Allow camera access or try Launch 3D Demo / Scan Photo."
-        : `Could not start ${stepName}: ${msg} — try Launch 3D Demo or Scan Photo.`,
+        ? "Camera permission blocked. Allow camera access or try Scan Photo / Video or 3D Practice Demo."
+        : `Could not start ${stepName}: ${msg} — try Scan Photo / Video or 3D Practice Demo.`,
       "bad"
     );
   }
@@ -2014,7 +2299,7 @@ async function startMediaScan(fileOrUrl) {
       $("intro").hidden = true;
       $("stageTopbar").hidden = false;
       mode = "live";
-      $("stageModeBadge").textContent = "Video · Body Scan";
+      $("stageModeBadge").textContent = "Video · Patient Scan";
       setStatus("Loading on-device MediaPipe 33-point body tracker…");
       await loadPoseTracker("VIDEO");
       if (token !== sessionToken) return;
@@ -2024,6 +2309,9 @@ async function startMediaScan(fileOrUrl) {
       resize();
 
       let lastT = -1;
+      let lastMsg = "";
+      const say = (msg, cls) => { if (lastMsg !== msg) { lastMsg = msg; setStatus(msg, cls); } };
+
       const tick = nowMs => {
         if (mode !== "live" || token !== sessionToken) return;
         rafId = requestAnimationFrame(tick);
@@ -2033,7 +2321,7 @@ async function startMediaScan(fileOrUrl) {
             updateTorsoFromPose(frozenPose.lms, frozenPose.worldLms, { instant: true });
           }
           applyStageAntiShake(false);
-          updateCaptureAndStabilityUI();
+          updateCaptureAndStabilityUI(nowMs);
           renderSceneFrame(nowMs, frozenPose ? frozenPose.lms : null, null);
           return;
         }
@@ -2041,22 +2329,28 @@ async function startMediaScan(fileOrUrl) {
         if (video.readyState < 2 || !video.videoWidth || !video.videoHeight || video.currentTime === lastT) return;
         lastT = video.currentTime;
         const ts = nextVideoTs(nowMs);
-        const pr = poseTracker.detectForVideo(video, ts);
-        const rawPose = pr.landmarks && pr.landmarks[0];
-        const worldLms = pr.worldLandmarks && pr.worldLandmarks[0];
-        const stagePose = rawPose ? mapMediaLandmarksToStage(rawPose, video.videoWidth, video.videoHeight) : null;
-        const poseLms = stabilizer.process(stagePose, nowMs, S.stabilize);
-        if (poseLms && updateTorsoFromPose(poseLms, worldLms)) {
-          lastPoseLms = poseLms;
-          lastWorldLms = worldLms;
-          setStatus(`Video body scan locked · Ready to Capture ECG Guide.`, "ok");
-        } else {
-          torso.found = false;
-          torsoGroup.visible = false;
-          setStatus("Searching for person's torso in video…", "warn");
+        let poseLms = null;
+        try {
+          const pr = poseTracker.detectForVideo(video, ts);
+          const rawPose = pr.landmarks && pr.landmarks[0];
+          const worldLms = pr.worldLandmarks && pr.worldLandmarks[0];
+          const stagePose = rawPose ? mapMediaLandmarksToStage(rawPose, video.videoWidth, video.videoHeight) : null;
+          poseLms = stabilizer.process(stagePose, nowMs, S.stabilize);
+          if (poseLms && updateTorsoFromPose(poseLms, worldLms)) {
+            lastPoseLms = poseLms;
+            lastWorldLms = worldLms;
+            say("Video patient scan locked — tap Capture Placement Guide.", "ok");
+          } else {
+            torso.found = false;
+            torsoGroup.visible = false;
+            say("Searching for patient's torso in video…", "warn");
+          }
+        } catch (err) {
+          say("Video tracker error: " + (err?.message || err), "bad");
+          return;
         }
         applyStageAntiShake(true);
-        updateCaptureAndStabilityUI();
+        updateCaptureAndStabilityUI(nowMs);
         renderSceneFrame(nowMs, poseLms, null);
       };
       rafId = requestAnimationFrame(tick);
@@ -2074,7 +2368,7 @@ async function startMediaScan(fileOrUrl) {
       $("intro").hidden = true;
       $("stageTopbar").hidden = false;
       mode = "photo";
-      $("stageModeBadge").textContent = "Photo · MediaPipe Body Scan";
+      $("stageModeBadge").textContent = "Photo · Patient Scan";
       setStatus("Running on-device MediaPipe 33-point body detection…");
       await loadPoseTracker("IMAGE");
       if (token !== sessionToken) return;
@@ -2085,19 +2379,25 @@ async function startMediaScan(fileOrUrl) {
       const rawPose = pr.landmarks && pr.landmarks[0];
       const worldLms = pr.worldLandmarks && pr.worldLandmarks[0];
       if (!rawPose) {
-        setStatus("No person torso detected in photo. Try a clearer front-facing upper-body photo.", "warn");
+        setStatus("No patient torso detected in photo. Try a clearer front-facing chest photo.", "warn");
       } else {
-        setStatus(`Torso detected (33 landmarks) · Ready to Capture ECG Guide.`, "ok");
+        setStatus("Torso detected — tap Capture Placement Guide to anchor SN & measure.", "ok");
       }
+
+      let cachedPoseLms = null;
+      photoPoseDirty = true;
 
       const tick = nowMs => {
         if (mode !== "photo" || token !== sessionToken) return;
         rafId = requestAnimationFrame(tick);
-        const poseLms = rawPose ? mapMediaLandmarksToStage(rawPose, photoStage.naturalWidth, photoStage.naturalHeight) : null;
-        if (poseLms) updateTorsoFromPose(poseLms, worldLms, { instant: true });
-        else torsoGroup.visible = false;
-        updateCaptureAndStabilityUI();
-        renderSceneFrame(nowMs, poseLms, null);
+        if (photoPoseDirty) {
+          photoPoseDirty = false;
+          cachedPoseLms = rawPose ? mapMediaLandmarksToStage(rawPose, photoStage.naturalWidth, photoStage.naturalHeight) : null;
+          if (cachedPoseLms) updateTorsoFromPose(cachedPoseLms, worldLms, { instant: true });
+          else torsoGroup.visible = false;
+          updateCaptureAndStabilityUI(nowMs);
+        }
+        renderSceneFrame(nowMs, cachedPoseLms, null);
       };
       rafId = requestAnimationFrame(tick);
     }

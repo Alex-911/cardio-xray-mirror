@@ -312,6 +312,12 @@
     color: var(--muted);
   }
 
+  .quick-dual {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
   .intro-cta-row {
     display: flex;
     flex-wrap: wrap;
@@ -430,7 +436,7 @@
   /* Live ECG Trace Widget */
   .ecg-strip-card {
     position: absolute;
-    inset-block-end: 12px;
+    inset-block-end: 68px;
     inset-inline-start: 12px;
     z-index: 4;
     background: rgba(6, 10, 17, 0.88);
@@ -486,7 +492,7 @@
   /* Bottom-Right Active Lead HUD Callout */
   .active-lead-hud {
     position: absolute;
-    inset-block-end: 12px;
+    inset-block-end: 68px;
     inset-inline-end: 12px;
     z-index: 4;
     display: flex;
@@ -621,6 +627,14 @@
     margin-block-end: 10px;
   }
 
+  .lead-grid:has(> :nth-child(6):last-child) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .lead-grid:has(> :nth-child(8):last-child) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
   .lead-pill {
     display: flex;
     align-items: center;
@@ -684,16 +698,63 @@
   }
 
   .lead-guide-desc {
-    margin: 0 0 9px;
+    margin: 0 0 8px;
     font-size: 12.5px;
     color: var(--muted);
     line-height: 1.4;
   }
 
+  .lead-guide-female {
+    margin: 0 0 7px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: color-mix(in srgb, #f472b6 14%, var(--surface));
+    border: 1px solid color-mix(in srgb, #f472b6 40%, var(--line));
+    font-size: 11.5px;
+    color: #fbcfe8;
+    line-height: 1.35;
+  }
+
+  .lead-guide-caution {
+    margin: 0 0 8px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--warn) 12%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+    font-size: 11.5px;
+    color: #fde68a;
+    line-height: 1.35;
+  }
+
   .lead-guide-nav {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 6px;
+  }
+
+  .protocol-seg {
+    margin-block-end: 8px;
+  }
+
+  .limb-protocol-note {
+    margin: 0 0 9px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    line-height: 1.35;
+    background: color-mix(in srgb, var(--accent) 10%, var(--well));
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+    color: #cfefff;
+  }
+
+  .limb-protocol-note.torso {
+    background: color-mix(in srgb, var(--warn) 10%, var(--well));
+    border-color: color-mix(in srgb, var(--warn) 32%, var(--line));
+    color: #fef3c7;
+  }
+
+  .demo-ecg-toggle {
+    margin-block: 8px 2px;
   }
 
   /* Checkboxes with :has(:checked) state styling */
@@ -1090,12 +1151,142 @@
     border-radius: 9px;
     padding: 8px 10px 6px;
     margin-block: 8px 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  /* Live Capture Readiness Gate */
+  .readiness-bar {
+    position: absolute;
+    inset-block-start: 56px;
+    inset-inline-start: 12px;
+    z-index: 4;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    pointer-events: none;
+  }
+
+  .ready-pill {
+    font: 600 11px/1 var(--font-mono);
+    padding: 5px 9px;
+    border-radius: 999px;
+    background: rgba(8, 13, 22, 0.86);
+    border: 1px solid color-mix(in srgb, var(--warn) 50%, var(--line));
+    color: var(--warn);
+    backdrop-filter: blur(8px);
+    white-space: nowrap;
+  }
+
+  .ready-pill.ok {
+    border-color: color-mix(in srgb, var(--ok) 58%, var(--line));
+    color: var(--ok);
+    background: color-mix(in srgb, var(--ok) 14%, rgba(6, 12, 18, 0.88));
+  }
+
+  /* One-Handed Bedside Bottom Dock */
+  .stage-bottom-dock {
+    position: absolute;
+    inset-block-end: 14px;
+    inset-inline: 12px;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    pointer-events: none;
+  }
+
+  .dock-btn {
+    pointer-events: auto;
+    font: 600 12.5px/1 var(--font-sans);
+    color: var(--fg);
+    background: rgba(8, 13, 22, 0.88);
+    border: 1px solid var(--line-strong);
+    backdrop-filter: blur(10px);
+    border-radius: 999px;
+    padding: 11px 14px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+  }
+
+  .dock-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: rgba(16, 26, 42, 0.94);
+  }
+
+  .dock-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .dock-btn[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--accent) 24%, rgba(6, 14, 24, 0.92));
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+
+  .dock-btn-capture {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 20px;
+    font-size: 13.5px;
+    background: color-mix(in srgb, var(--ok) 26%, #071e15);
+    border-color: color-mix(in srgb, var(--ok) 72%, var(--line));
+    color: #ecfdf5;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
+
+  .dock-btn-capture:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--ok) 36%, #0a2a1e);
+    border-color: var(--ok);
+  }
+
+  .dock-btn-capture.is-ready:not(:disabled) {
+    background: #16a34a;
+    border-color: #86efac;
+    color: #03150a;
+  }
+
+  .countdown-badge {
+    font: 700 11.5px/1 var(--font-mono);
+    padding: 3px 6px;
+    border-radius: 999px;
+    background: rgba(3, 16, 10, 0.78);
+    color: #86efac;
+  }
+
+  @media (max-width: 640px) {
+    .readiness-bar {
+      inset-block-start: 48px;
+      gap: 4px;
+    }
+    .ready-pill {
+      font-size: 10px;
+      padding: 4px 7px;
+    }
+    .stage-bottom-dock {
+      inset-block-end: 10px;
+      gap: 6px;
+    }
+    .dock-btn {
+      padding: 9px 11px;
+      font-size: 11.5px;
+    }
+    .dock-btn-capture {
+      padding: 10px 15px;
+      font-size: 12.5px;
+    }
   }
 
   /* Native Measurable ECG Blueprint Dialog (<dialog>) */
   .capture-modal {
     box-sizing: border-box;
-    inline-size: min(1240px, calc(100vw - 24px));
+    inline-size: min(1260px, calc(100vw - 24px));
     max-inline-size: none;
     max-block-size: calc(100dvh - 24px);
     padding: 0;
@@ -1107,9 +1298,15 @@
     overflow: hidden;
   }
 
+  .capture-modal:modal {
+    overscroll-behavior: contain;
+  }
+
   .capture-modal::backdrop {
     background: rgba(3, 6, 12, 0.8);
     backdrop-filter: blur(6px);
+    overflow: hidden;
+    overscroll-behavior: contain;
   }
 
   .capture-shell {
@@ -1186,6 +1383,12 @@
     flex-wrap: wrap;
   }
 
+  .toolbar-sub-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
   .capture-tool-hint {
     margin: 0;
     font-size: 12px;
@@ -1209,7 +1412,7 @@
     block-size: auto;
     max-block-size: 62dvh;
     object-fit: contain;
-    cursor: crosshair;
+    cursor: grab;
     touch-action: none;
   }
 
@@ -1240,6 +1443,65 @@
     text-transform: uppercase;
     letter-spacing: 0.08em;
     color: var(--muted);
+  }
+
+  /* Bedside Step-by-Step Checklist Card inside Blueprint Modal */
+  .step-card {
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+    background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  }
+
+  .step-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .step-progress {
+    font: 700 11px/1 var(--font-mono);
+    color: var(--ok);
+    background: color-mix(in srgb, var(--ok) 14%, var(--well));
+    border: 1px solid color-mix(in srgb, var(--ok) 40%, var(--line));
+    padding: 4px 8px;
+    border-radius: 999px;
+  }
+
+  .step-metrics {
+    margin: 0;
+    font: 600 12px/1.35 var(--font-mono);
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .step-palpation {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--fg);
+    line-height: 1.4;
+  }
+
+  .step-card-actions {
+    display: grid;
+    grid-template-columns: auto 1fr auto auto;
+    gap: 6px;
+    margin-block-start: 2px;
+  }
+
+  .btn-step-next {
+    font: 600 12.5px/1.2 var(--font-sans);
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--ok) 65%, var(--line));
+    background: color-mix(in srgb, var(--ok) 22%, #071e15);
+    color: #dcfce7;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .btn-step-next:hover {
+    background: color-mix(in srgb, var(--ok) 34%, #092a1e);
+    border-color: var(--ok);
   }
 
   .capture-cal-stack {
@@ -1317,6 +1579,23 @@
     white-space: nowrap;
   }
 
+  .capture-table tbody tr {
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+  }
+
+  .capture-table tbody tr:hover {
+    background: rgba(103, 213, 255, 0.06);
+  }
+
+  .capture-table tbody tr.is-focused {
+    background: rgba(103, 213, 255, 0.14);
+  }
+
+  .capture-table tbody tr.is-placed {
+    background: rgba(74, 222, 128, 0.08);
+  }
+
   .capture-table td {
     padding: 5px 6px;
     border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
@@ -1325,6 +1604,21 @@
 
   .capture-table tr:last-child td {
     border-bottom: 0;
+  }
+
+  .lead-code-cell {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+
+  .tbl-place-chk {
+    inline-size: 14px;
+    block-size: 14px;
+    accent-color: var(--ok);
+    cursor: pointer;
+    margin: 0;
   }
 
   .capture-table td.num {
@@ -1342,11 +1636,11 @@
 
   .tbl-lead-badge {
     display: inline-block;
-    min-inline-size: 30px;
+    min-inline-size: 46px;
     text-align: center;
     padding: 3px 6px;
     border-radius: 5px;
-    font: 700 11.5px/1 var(--font-mono);
+    font: 700 11px/1 var(--font-mono);
   }
 
   .capture-actions {
@@ -1357,9 +1651,14 @@
 
   .capture-actions .btn-primary,
   .capture-actions .btn-secondary {
-    flex: 1 1 150px;
-    padding: 11px 14px;
-    font-size: 13px;
+    flex: 1 1 140px;
+    padding: 11px 12px;
+    font-size: 12.5px;
+  }
+
+  .btn-verify-live {
+    border-color: color-mix(in srgb, var(--ok) 55%, var(--line));
+    color: #bbf7d0;
   }
 
   .print-only-sheet {
@@ -1368,7 +1667,7 @@
 
   @media print {
     body {
-      background: #070c14 !important;
+      background: #ffffff !important;
       margin: 0 !important;
     }
     .app-shell,

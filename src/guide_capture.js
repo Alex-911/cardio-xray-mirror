@@ -1,14 +1,20 @@
-// Detailed Measurable ECG Placement Blueprint Generator & Interactive Caliper Tool
-// Captures the live/frozen person + 3D thoracic X-Ray layer, calibrates real-world cm
-// (by Patient Height, Shoulder Width, or 2-Point Reference Object), draws anatomical
-// reference lines (Suprasternal Notch, Midsternal Line, Midclavicular Line, 10 cm Scale Bar),
-// supports interactive 2-point cm/mm measuring, and exports a high-resolution clinical PNG sheet.
+// Detailed Measurable ECG Placement Blueprint Generator, 2-Point Sternum Anchor Tool,
+// Bedside Step-by-Step Placement Checklist, Interactive Caliper, and Print/PNG Exporter.
 
-const SUPRASTERNAL_NOTCH_LOCAL = [0, 12.4, 7.6];
-const XIPHOID_LOCAL = [0, -4.8, 11.0];
-const MCL_TOP_LOCAL = [8.36, 11.6, 5.2];
-const MCL_BOT_LOCAL = [8.36, -12.0, 11.6];
-const REF_SHOULDER_MODEL_CM = 34.76; // META.anchors[11][0] - META.anchors[12][0]
+import {
+  SUPRASTERNAL_NOTCH_LOCAL,
+  STERNAL_ANGLE_LOCAL,
+  XIPHOID_LOCAL,
+  MCL_TOP_LOCAL,
+  MCL_BOT_LOCAL,
+  DISTAL_LIMB_LEADS,
+  getProtocolSpec,
+  getClinicalLeadGuidance,
+  getShoulderRatioForSex,
+  buildSternumAnchorTransform,
+  applySternumAnchorTransform,
+  computePlacementMetrics,
+} from "./placement.js";
 
 function isLightHex(hex) {
   const n = parseInt(String(hex || "#ffffff").replace("#", ""), 16);
@@ -84,6 +90,29 @@ function drawPillTag(ctx, text, x, y, opts = {}) {
   ctx.restore();
 }
 
+function wrapTextLines(ctx, text, maxWidth, maxLines = 3) {
+  const words = String(text || "").split(/\s+/).filter(Boolean);
+  const lines = [];
+  let cur = "";
+  for (const w of words) {
+    const test = cur ? `${cur} ${w}` : w;
+    if (!cur || ctx.measureText(test).width <= maxWidth) {
+      cur = test;
+    } else {
+      lines.push(cur);
+      cur = w;
+      if (lines.length >= maxLines - 1) break;
+    }
+  }
+  if (cur) {
+    // Append remaining words onto last line if truncated
+    const usedCount = lines.join(" ").split(/\s+/).filter(Boolean).length;
+    const rem = words.slice(usedCount).join(" ");
+    lines.push(rem || cur);
+  }
+  return lines;
+}
+
 export class GuideCaptureController {
   constructor(dom) {
     this.dialog = dom.dialog;
@@ -95,8 +124,9 @@ export class GuideCaptureController {
     this.toolHintEl = dom.toolHintEl;
     this.printImg = dom.printImg;
 
-    // Controls
+    // Calibration controls
     this.calModeEl = dom.calModeEl;
+    this.sexEl = dom.sexEl;
     this.heightRow = dom.heightRow;
     this.heightInput = dom.heightInput;
     this.shoulderRow = dom.shoulderRow;
@@ -105,57 +135,138 @@ export class GuideCaptureController {
     this.refPresetEl = dom.refPresetEl;
     this.refCmInput = dom.refCmInput;
 
+    // Layer toggles
     this.chkXray = dom.chkXray;
     this.chkGuides = dom.chkGuides;
     this.chkScaleBar = dom.chkScaleBar;
     this.chkFlip = dom.chkFlip;
+    this.chkLightPrint = dom.chkLightPrint;
 
+    // Canvas tool buttons
+    this.btnToolAnchor = dom.btnToolAnchor;
     this.btnToolMeasure = dom.btnToolMeasure;
     this.btnToolCalib = dom.btnToolCalib;
+    this.btnResetAnchors = dom.btnResetAnchors;
     this.btnClearRuler = dom.btnClearRuler;
+
+    // Guided bedside placement step card inside modal
+    this.stepCardEl = dom.stepCardEl;
+    this.stepProgressEl = dom.stepProgressEl;
+    this.stepBadgeEl = dom.stepBadgeEl;
+    this.stepTitleEl = dom.stepTitleEl;
+    this.stepMetricsEl = dom.stepMetricsEl;
+    this.stepPalpationEl = dom.stepPalpationEl;
+    this.stepFemaleNoteEl = dom.stepFemaleNoteEl;
+    this.stepCautionEl = dom.stepCautionEl;
+    this.btnStepPrev = dom.btnStepPrev;
+    this.btnStepPlaceNext = dom.btnStepPlaceNext;
+    this.btnStepAll = dom.btnStepAll;
+    this.btnStepSpeak = dom.btnStepSpeak;
+    this.limbBannerEl = dom.limbBannerEl;
+
+    // Action buttons
     this.btnDownloadPng = dom.btnDownloadPng;
     this.btnPrintPdf = dom.btnPrintPdf;
+    this.btnVerifyOverlay = dom.btnVerifyOverlay;
     this.btnClose = dom.btnClose;
     this.btnCloseFoot = dom.btnCloseFoot;
 
     this.snapshot = null;
     this.calMode = "height"; // "height" | "shoulder" | "object"
+    this.sex = "male";       // "male" | "female"
     this.heightCm = 172;
     this.shoulderCm = 36.5;
-    this.refObjCm = 8.56; // ISO/IEC 7810 ID-1 credit/ID card width
+    this.refObjCm = 8.56;
 
     this.showXray = true;
     this.showGuides = true;
     this.showScaleBar = true;
     this.flipH = false;
+    this.lightPrint = true;
 
-    this.activeTool = "measure"; // "measure" | "calibrate"
-    this.measurements = [];      // [{ a: {x, y}, b: {x, y} }] in snapshot stage coords (0..W, 0..H)
-    this.calibSegment = null;    // { a: {x, y}, b: {x, y} } in snapshot stage coords
+    this.activeTool = "anchor"; // "anchor" | "measure" | "calibrate"
+    this.customSn = null;       // { x, y } unflipped snapshot coords
+    this.customXiph = null;     // { x, y } unflipped snapshot coords
+    this.draggingPin = null;    // "sn" | "xiph" | null
+    this.anchorsAdjusted = false;
+
+    this.measurements = [];     // [{ a: {x, y}, b: {x, y} }]
+    this.calibSegment = null;   // { a: {x, y}, b: {x, y} }
     this.draftSeg = null;
     this.dragging = false;
 
+    // Bedside placement step state
+    this.focusedLeadId = null;
+    this.placedIds = new Set();
+    this.voiceAuto = false;
+
     this.onCloseCallback = null;
+    this.onSexChangeCallback = null;
+    this.onVerifyCallback = null;
+
     this._bindEvents();
   }
 
+  _speak(text) {
+    try {
+      if (!("speechSynthesis" in window) || !text) return;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = 0.98;
+      window.speechSynthesis.speak(u);
+    } catch {
+      /* ignore speech errors */
+    }
+  }
+
+  _stopSpeech() {
+    try {
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    } catch { /* ignore */ }
+  }
+
   _bindEvents() {
+    // Fallback for browsers without native <dialog closedby="any"> support (e.g. Safari)
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      this.dialog.addEventListener("click", event => {
+        if (event.target !== this.dialog) return;
+        const rect = this.dialog.getBoundingClientRect();
+        const inside = (
+          rect.top <= event.clientY &&
+          event.clientY <= rect.top + rect.height &&
+          rect.left <= event.clientX &&
+          event.clientX <= rect.left + rect.width
+        );
+        if (!inside) this.dialog.close();
+      });
+    }
+
     this.calModeEl.addEventListener("change", () => {
       this.calMode = this.calModeEl.value;
       if (this.calMode === "object") {
         this.activeTool = "calibrate";
       } else if (this.activeTool === "calibrate") {
-        this.activeTool = "measure";
+        this.activeTool = "anchor";
       }
       this._syncControls();
       this.render();
     });
 
+    if (this.sexEl) {
+      this.sexEl.addEventListener("change", () => {
+        this.sex = this.sexEl.value === "female" ? "female" : "male";
+        this.shoulderCm = +(this.heightCm * getShoulderRatioForSex(this.sex)).toFixed(1);
+        this.shoulderInput.value = String(this.shoulderCm);
+        if (typeof this.onSexChangeCallback === "function") this.onSexChangeCallback(this.sex);
+        this.render();
+      });
+    }
+
     this.heightInput.addEventListener("input", () => {
       const v = parseFloat(this.heightInput.value);
       if (Number.isFinite(v) && v >= 90 && v <= 240) {
         this.heightCm = v;
-        this.shoulderCm = +(v * 0.212).toFixed(1);
+        this.shoulderCm = +(v * getShoulderRatioForSex(this.sex)).toFixed(1);
         this.shoulderInput.value = String(this.shoulderCm);
         this.render();
       }
@@ -189,14 +300,23 @@ export class GuideCaptureController {
     this.chkXray.addEventListener("change", () => { this.showXray = this.chkXray.checked; this.render(); });
     this.chkGuides.addEventListener("change", () => { this.showGuides = this.chkGuides.checked; this.render(); });
     this.chkScaleBar.addEventListener("change", () => { this.showScaleBar = this.chkScaleBar.checked; this.render(); });
-    this.chkFlip.addEventListener("change", () => {
-      this.flipH = this.chkFlip.checked;
-      this.render();
-    });
+    this.chkFlip.addEventListener("change", () => { this.flipH = this.chkFlip.checked; this.render(); });
+    if (this.chkLightPrint) {
+      this.chkLightPrint.addEventListener("change", () => { this.lightPrint = this.chkLightPrint.checked; });
+    }
+
+    if (this.btnToolAnchor) {
+      this.btnToolAnchor.addEventListener("click", () => {
+        this.activeTool = "anchor";
+        this._syncControls();
+        this.render();
+      });
+    }
 
     this.btnToolMeasure.addEventListener("click", () => {
       this.activeTool = "measure";
       this._syncControls();
+      this.render();
     });
 
     this.btnToolCalib.addEventListener("click", () => {
@@ -207,42 +327,125 @@ export class GuideCaptureController {
       this.render();
     });
 
+    if (this.btnResetAnchors) {
+      this.btnResetAnchors.addEventListener("click", () => {
+        if (!this.snapshot) return;
+        this.customSn = { ...this.snapshot.snPt };
+        this.customXiph = { ...this.snapshot.xiphPt };
+        this.anchorsAdjusted = false;
+        this._syncControls();
+        this.render();
+      });
+    }
+
     this.btnClearRuler.addEventListener("click", () => {
       this.measurements = [];
       this.draftSeg = null;
       this.render();
     });
 
+    // Step-by-step bedside placement buttons
+    if (this.btnStepPrev) {
+      this.btnStepPrev.addEventListener("click", () => this._stepFocus(-1));
+    }
+    if (this.btnStepPlaceNext) {
+      this.btnStepPlaceNext.addEventListener("click", () => this._markPlacedAndAdvance());
+    }
+    if (this.btnStepAll) {
+      this.btnStepAll.addEventListener("click", () => {
+        this.focusedLeadId = null;
+        this._stopSpeech();
+        this.render();
+      });
+    }
+    if (this.btnStepSpeak) {
+      this.btnStepSpeak.addEventListener("click", () => {
+        if (!this.snapshot) return;
+        const metrics = this.computeMetrics();
+        const active = metrics.rows.find(r => r.id === this.focusedLeadId) || metrics.rows[0];
+        if (!active) return;
+        if (!this.focusedLeadId) this.focusedLeadId = active.id;
+        const g = getClinicalLeadGuidance(active, { sex: this.sex, colorStd: this.snapshot.colorStd });
+        const distCue = `Measure ${active.downSnCm.toFixed(1)} centimeters down from the suprasternal notch. ${active.stepText}.`;
+        this._speak(`${g.voiceText} ${distCue}`);
+        this.render();
+      });
+    }
+
     this.btnDownloadPng.addEventListener("click", () => this.downloadDetailedPng());
     this.btnPrintPdf.addEventListener("click", () => this.printSheet());
 
+    if (this.btnVerifyOverlay) {
+      this.btnVerifyOverlay.addEventListener("click", () => {
+        this._stopSpeech();
+        if (this.dialog.open) this.dialog.close();
+        if (typeof this.onVerifyCallback === "function") this.onVerifyCallback();
+      });
+    }
+
     const closeHandler = () => {
+      this._stopSpeech();
       if (this.dialog.open) this.dialog.close();
     };
     this.btnClose.addEventListener("click", closeHandler);
     this.btnCloseFoot.addEventListener("click", closeHandler);
     this.dialog.addEventListener("close", () => {
+      this._stopSpeech();
       if (typeof this.onCloseCallback === "function") this.onCloseCallback();
     });
 
-    // Pointer interaction on blueprint canvas (2-point ruler & object calibration)
+    // Pointer interaction on blueprint canvas (2-pt sternum anchor, 2-pt ruler, object calibration)
     const toCanvasPt = e => {
       const r = this.canvas.getBoundingClientRect();
       const scaleX = this.snapshot.width / Math.max(1, r.width);
       const scaleY = this.snapshot.height / Math.max(1, r.height);
       const dispX = Math.max(0, Math.min(this.snapshot.width, (e.clientX - r.left) * scaleX));
       const dispY = Math.max(0, Math.min(this.snapshot.height, (e.clientY - r.top) * scaleY));
-      // Store unflipped coordinates so toggling Flip H keeps lines locked to body
       return {
         x: this.flipH ? this.snapshot.width - dispX : dispX,
         y: dispY,
       };
     };
 
+    const hitSternumPin = pt => {
+      if (!this.customSn || !this.customXiph) return null;
+      const hitRad = Math.max(26, this.snapshot.width * 0.042);
+      const dSn = Math.hypot(pt.x - this.customSn.x, pt.y - this.customSn.y);
+      const dXp = Math.hypot(pt.x - this.customXiph.x, pt.y - this.customXiph.y);
+      if (dSn <= hitRad && dSn <= dXp) return "sn";
+      if (dXp <= hitRad) return "xiph";
+      return null;
+    };
+
     this.canvas.addEventListener("pointerdown", e => {
       if (!this.snapshot) return;
       e.preventDefault();
       const pt = toCanvasPt(e);
+
+      if (this.activeTool === "anchor") {
+        const pin = hitSternumPin(pt);
+        if (pin) {
+          this.draggingPin = pin;
+          try { this.canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+          this.render();
+          return;
+        }
+        // Clicking near an electrode selects it for bedside guidance
+        const metrics = this.computeMetrics();
+        const xform = this._getAnchorTransform();
+        let bestId = null, bestD = 28;
+        for (const row of metrics.rows) {
+          const p = applySternumAnchorTransform(row.pt, xform);
+          const d = Math.hypot(pt.x - p.x, pt.y - p.y);
+          if (d < bestD) { bestD = d; bestId = row.id; }
+        }
+        if (bestId) {
+          this.focusedLeadId = this.focusedLeadId === bestId ? null : bestId;
+          this.render();
+        }
+        return;
+      }
+
       this.dragging = true;
       this.draftSeg = { a: pt, b: pt };
       try { this.canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
@@ -250,12 +453,45 @@ export class GuideCaptureController {
     });
 
     this.canvas.addEventListener("pointermove", e => {
-      if (!this.dragging || !this.draftSeg || !this.snapshot) return;
-      this.draftSeg.b = toCanvasPt(e);
+      if (!this.snapshot) return;
+      const pt = toCanvasPt(e);
+
+      if (this.draggingPin) {
+        if (this.draggingPin === "sn") {
+          // Keep SN at least 24px away from Xiphoid
+          if (Math.hypot(pt.x - this.customXiph.x, pt.y - this.customXiph.y) >= 24) {
+            this.customSn = pt;
+            this.anchorsAdjusted = true;
+          }
+        } else if (this.draggingPin === "xiph") {
+          if (Math.hypot(pt.x - this.customSn.x, pt.y - this.customSn.y) >= 24) {
+            this.customXiph = pt;
+            this.anchorsAdjusted = true;
+          }
+        }
+        this._syncControls();
+        this.render();
+        return;
+      }
+
+      if (this.activeTool === "anchor") {
+        const hoverPin = hitSternumPin(pt);
+        this.canvas.style.cursor = hoverPin ? "grab" : "pointer";
+        return;
+      }
+
+      this.canvas.style.cursor = "crosshair";
+      if (!this.dragging || !this.draftSeg) return;
+      this.draftSeg.b = pt;
       this.render();
     });
 
     const finishDrag = () => {
+      if (this.draggingPin) {
+        this.draggingPin = null;
+        this.render();
+        return;
+      }
       if (!this.dragging || !this.draftSeg || !this.snapshot) return;
       this.dragging = false;
       const seg = this.draftSeg;
@@ -266,7 +502,6 @@ export class GuideCaptureController {
           this.calibSegment = seg;
           this.calMode = "object";
           this.calModeEl.value = "object";
-          // Switch back to measure after calibrating so next drag measures body distances
           this.activeTool = "measure";
           this._syncControls();
         } else {
@@ -279,37 +514,92 @@ export class GuideCaptureController {
 
     this.canvas.addEventListener("pointerup", finishDrag);
     this.canvas.addEventListener("pointercancel", () => {
+      this.draggingPin = null;
       this.dragging = false;
       this.draftSeg = null;
       this.render();
     });
   }
 
+  _stepFocus(dir) {
+    if (!this.snapshot) return;
+    const rows = this.computeMetrics().rows;
+    if (!rows.length) return;
+    const idx = rows.findIndex(r => r.id === this.focusedLeadId);
+    if (idx === -1) {
+      this.focusedLeadId = dir > 0 ? rows[0].id : rows[rows.length - 1].id;
+    } else {
+      this.focusedLeadId = rows[(idx + dir + rows.length) % rows.length].id;
+    }
+    this.render();
+  }
+
+  _markPlacedAndAdvance() {
+    if (!this.snapshot) return;
+    const rows = this.computeMetrics().rows;
+    if (!rows.length) return;
+    if (!this.focusedLeadId) {
+      this.focusedLeadId = rows[0].id;
+      this.render();
+      return;
+    }
+    this.placedIds.add(this.focusedLeadId);
+    // Find next unplaced lead in bedside placement sequence
+    const curIdx = rows.findIndex(r => r.id === this.focusedLeadId);
+    let nextLead = null;
+    for (let offset = 1; offset <= rows.length; offset++) {
+      const cand = rows[(curIdx + offset) % rows.length];
+      if (!this.placedIds.has(cand.id)) {
+        nextLead = cand;
+        break;
+      }
+    }
+    this.focusedLeadId = nextLead ? nextLead.id : null;
+    this.render();
+  }
+
+  _getAnchorTransform() {
+    if (!this.snapshot || !this.customSn || !this.customXiph) {
+      return { scale: 1, cos: 1, sin: 0, valid: false };
+    }
+    return buildSternumAnchorTransform(
+      this.snapshot.snPt,
+      this.snapshot.xiphPt,
+      this.customSn,
+      this.customXiph
+    );
+  }
+
   _syncControls() {
     this.heightRow.hidden = this.calMode !== "height";
     this.shoulderRow.hidden = this.calMode !== "shoulder";
     this.refObjRow.hidden = this.calMode !== "object";
+    if (this.btnToolAnchor) this.btnToolAnchor.setAttribute("aria-pressed", String(this.activeTool === "anchor"));
     this.btnToolMeasure.setAttribute("aria-pressed", String(this.activeTool === "measure"));
     this.btnToolCalib.setAttribute("aria-pressed", String(this.activeTool === "calibrate"));
+    if (this.btnResetAnchors) this.btnResetAnchors.disabled = !this.anchorsAdjusted;
     this.chkXray.checked = this.showXray;
     this.chkGuides.checked = this.showGuides;
     this.chkScaleBar.checked = this.showScaleBar;
     this.chkFlip.checked = this.flipH;
+    if (this.chkLightPrint) this.chkLightPrint.checked = this.lightPrint;
     this.calModeEl.value = this.calMode;
+    if (this.sexEl) this.sexEl.value = this.sex;
     this.heightInput.value = String(this.heightCm);
     this.shoulderInput.value = String(this.shoulderCm);
     this.refCmInput.value = String(this.refObjCm);
 
-    if (this.activeTool === "calibrate") {
-      this.toolHintEl.textContent = `Drag across a known object (e.g. ${this.refObjCm} cm card or ruler) in the photo to lock exact scale.`;
+    if (this.activeTool === "anchor") {
+      this.toolHintEl.textContent =
+        "Drag the cyan SN (top of breastbone) & Xiphoid pins onto the patient's visible sternum to lock electrode accuracy. Click any lead disc to focus it.";
+    } else if (this.activeTool === "calibrate") {
+      this.toolHintEl.textContent =
+        `Drag across a known object (e.g. ${this.refObjCm} cm card or ruler held flat on the chest) to lock exact cm scale.`;
     } else {
-      this.toolHintEl.textContent = "Drag anywhere on the chest image to measure real distance in cm & mm.";
+      this.toolHintEl.textContent = "Drag anywhere on the chest photo to measure real distance in cm & mm.";
     }
   }
 
-  /**
-   * Capture current stage snapshot and open the measurable ECG blueprint dialog.
-   */
   captureAndOpen(ctx) {
     const {
       width,
@@ -322,19 +612,27 @@ export class GuideCaptureController {
       renderCleanXray,
       projectLocal,
       leads,
-      leadPreset,
+      ecgMode,
       colorStd,
       posture,
+      sex,
       scaleX,
       scaleY,
       scaleZ,
       anchors,
       onClose,
+      onSexChange,
+      onVerify,
     } = ctx;
 
     this.onCloseCallback = onClose || null;
+    this.onSexChangeCallback = onSexChange || null;
+    this.onVerifyCallback = onVerify || null;
+    if (sex === "male" || sex === "female") {
+      this.sex = sex;
+      this.shoulderCm = +(this.heightCm * getShoulderRatioForSex(this.sex)).toFixed(1);
+    }
 
-    // Limit internal blueprint resolution cleanly while keeping sharp detail
     const maxDim = 1120;
     const scaleRatio = Math.min(1.5, maxDim / Math.max(width, height));
     const capW = Math.max(320, Math.round(width * scaleRatio));
@@ -342,7 +640,7 @@ export class GuideCaptureController {
     const ptScaleX = capW / width;
     const ptScaleY = capH / height;
 
-    // 1. Capture clean background image (video frame, scanned photo, or studio backdrop)
+    // 1. Clean patient photo / video frame
     const bgCanvas = document.createElement("canvas");
     bgCanvas.width = capW;
     bgCanvas.height = capH;
@@ -361,7 +659,7 @@ export class GuideCaptureController {
       bgCtx.fillRect(0, 0, capW, capH);
     }
 
-    // 2. Capture clean 3D thoracic X-ray anatomy layer (without 3D electrode studs to avoid overlap)
+    // 2. Clean 3D thoracic X-ray layer (without 3D electrode pads to prevent doubling)
     if (typeof renderCleanXray === "function") renderCleanXray();
     const xrayCanvas = document.createElement("canvas");
     xrayCanvas.width = capW;
@@ -380,15 +678,14 @@ export class GuideCaptureController {
       return { x: p.x * ptScaleX, y: p.y * ptScaleY, ndcZ: p.ndcZ };
     };
 
-    // Project key palpable anatomical landmarks
     const snPt = projScaled(SUPRASTERNAL_NOTCH_LOCAL);
+    const aolPt = projScaled(STERNAL_ANGLE_LOCAL);
     const xiphPt = projScaled(XIPHOID_LOCAL);
     const sh11Pt = projScaled(anchors[11]); // Patient Left shoulder
     const sh12Pt = projScaled(anchors[12]); // Patient Right shoulder
     const mclTop = projScaled(MCL_TOP_LOCAL);
     const mclBot = projScaled(MCL_BOT_LOCAL);
 
-    // Measure projected pixels per 1.0 model-scaled cm right at the anterior chest plane (z = 12.5)
     const c0 = projScaled([0, 0, 12.5]);
     const cX10 = projScaled([10 / Math.max(0.1, scaleX), 0, 12.5]);
     const cY10 = projScaled([0, 10 / Math.max(0.1, scaleY), 12.5]);
@@ -415,7 +712,7 @@ export class GuideCaptureController {
       height: capH,
       mode,
       mirrored,
-      leadPreset,
+      ecgMode: ecgMode || "12-std",
       colorStd,
       posture,
       timestamp: new Date(),
@@ -426,6 +723,7 @@ export class GuideCaptureController {
       scaleZ,
       rawPxPerModelCm,
       snPt,
+      aolPt,
       xiphPt,
       sh11Pt,
       sh12Pt,
@@ -434,14 +732,23 @@ export class GuideCaptureController {
       leads: capturedLeads,
     };
 
-    // Reset transient overlays for fresh capture
+    // Reset transient state for fresh capture
+    this.customSn = { ...snPt };
+    this.customXiph = { ...xiphPt };
+    this.anchorsAdjusted = false;
     this.measurements = [];
     this.calibSegment = null;
     this.draftSeg = null;
     this.flipH = false;
+    this.placedIds = new Set();
+    this.focusedLeadId = "V1";
+    this.activeTool = "anchor";
     if (this.calMode === "object") {
       this.calMode = "height";
-      this.activeTool = "measure";
+    }
+
+    if (this.btnVerifyOverlay) {
+      this.btnVerifyOverlay.hidden = mode !== "live";
     }
 
     this.canvas.width = capW;
@@ -454,140 +761,52 @@ export class GuideCaptureController {
     }
   }
 
-  /**
-   * Compute calibrated physical scale (pxPerCm at chest wall, real-world cm multiplier, and lead table rows).
-   */
   computeMetrics() {
     const snap = this.snapshot;
-    const modelShCm = REF_SHOULDER_MODEL_CM * snap.scaleX;
-    let unitRatio = 1.0;
-    let pxPerCm = snap.rawPxPerModelCm;
-    let basisLabel = "";
+    const xform = this._getAnchorTransform();
+    const calibSegmentPx = this.calibSegment
+      ? Math.hypot(this.calibSegment.b.x - this.calibSegment.a.x, this.calibSegment.b.y - this.calibSegment.a.y)
+      : 0;
 
-    if (this.calMode === "object" && this.calibSegment) {
-      const segPx = Math.hypot(
-        this.calibSegment.b.x - this.calibSegment.a.x,
-        this.calibSegment.b.y - this.calibSegment.a.y
-      );
-      if (segPx > 6 && this.refObjCm > 0) {
-        pxPerCm = segPx / this.refObjCm;
-        unitRatio = snap.rawPxPerModelCm / pxPerCm;
-        const estSh = (modelShCm * unitRatio).toFixed(1);
-        basisLabel = `Ref Object (${this.refObjCm} cm) · Est. Shoulders ${estSh} cm`;
-      }
-    }
-
-    if (!basisLabel) {
-      const targetShCm = this.calMode === "shoulder" ? this.shoulderCm : this.heightCm * 0.212;
-      unitRatio = targetShCm / Math.max(10, modelShCm);
-      pxPerCm = snap.rawPxPerModelCm / Math.max(0.25, unitRatio);
-      if (this.calMode === "shoulder") {
-        basisLabel = `Measured Shoulders ${targetShCm.toFixed(1)} cm`;
-      } else if (this.calMode === "object") {
-        basisLabel = `Waiting for 2-pt object drag (using Height ${this.heightCm} cm)`;
-      } else {
-        basisLabel = `Height ${Math.round(this.heightCm)} cm · Est. Shoulders ${targetShCm.toFixed(1)} cm`;
-      }
-    }
-
-    const toReal3D = localPos => [
-      localPos[0] * snap.scaleX * unitRatio,
-      localPos[1] * snap.scaleY * unitRatio,
-      localPos[2] * snap.scaleZ * unitRatio,
-    ];
-
-    const sn3 = toReal3D(SUPRASTERNAL_NOTCH_LOCAL);
-
-    // Build map for step-to-step tape distances
-    const realById = {};
-    for (const l of snap.leads) {
-      realById[l.id] = toReal3D(l.localPos);
-    }
-
-    const chestArcDist = (pA, pB) => {
-      if (!pA || !pB) return null;
-      const dx = pB[0] - pA[0];
-      const dy = pB[1] - pA[1];
-      const dz = pB[2] - pA[2];
-      const chord = Math.hypot(dx, dy, dz);
-      // Ribcage wraps elliptically around lateral chest; slight arc correction when Δz is large
-      const arcBoost = Math.abs(dz) > 2.0 ? 1.055 : 1.015;
-      return chord * arcBoost;
-    };
-
-    const prevRefMap = {
-      V1: { ref: "MSL", label: "from midline" },
-      V2: { ref: "V1", label: "L of V1" },
-      V3: { ref: "V2", label: "from V2" },
-      V4: { ref: "V3", label: "from V3" },
-      V5: { ref: "V4", label: "around from V4" },
-      V6: { ref: "V5", label: "around from V5" },
-      RA: { ref: "SN", label: "R from SN" },
-      LA: { ref: "SN", label: "L from SN" },
-      RL: { ref: "MSL", label: "R of midline" },
-      LL: { ref: "MSL", label: "L of midline" },
-    };
-
-    const rows = snap.leads.map(l => {
-      const r3 = realById[l.id];
-      const downSnCm = sn3[1] - r3[1];
-
-      // Lateral surface distance from Midsternal Line (accounts for chest wrap on V5/V6)
-      let latCm = Math.abs(r3[0]);
-      if (l.id === "V5" && realById.V4) {
-        latCm = Math.abs(realById.V4[0]) + chestArcDist(realById.V4, r3);
-      } else if (l.id === "V6" && realById.V4 && realById.V5) {
-        latCm = Math.abs(realById.V4[0]) + chestArcDist(realById.V4, realById.V5) + chestArcDist(realById.V5, r3);
-      }
-      const side = r3[0] < -0.2 ? "R" : r3[0] > 0.2 ? "L" : "Mid";
-
-      let stepText = "—";
-      let stepCm = null;
-      const spec = prevRefMap[l.id];
-      if (spec) {
-        if (spec.ref === "MSL") {
-          stepCm = Math.abs(r3[0]);
-          stepText = `${stepCm.toFixed(1)} cm ${side === "R" ? "R" : "L"} of midline`;
-        } else if (spec.ref === "SN") {
-          stepCm = chestArcDist(sn3, r3);
-          stepText = `${stepCm.toFixed(1)} cm ${spec.label}`;
-        } else if (realById[spec.ref]) {
-          stepCm = chestArcDist(realById[spec.ref], r3);
-          stepText = `${stepCm.toFixed(1)} cm ${spec.label}`;
-        }
-      }
-
-      return {
-        ...l,
-        real3D: r3,
-        downSnCm,
-        latCm,
-        side,
-        stepCm,
-        stepText,
-      };
+    return computePlacementMetrics({
+      leads: snap.leads,
+      ecgMode: snap.ecgMode,
+      sex: this.sex,
+      calMode: this.calMode,
+      heightCm: this.heightCm,
+      shoulderCm: this.shoulderCm,
+      refObjCm: this.refObjCm,
+      calibSegmentPx,
+      rawPxPerModelCm: snap.rawPxPerModelCm,
+      scaleX: snap.scaleX,
+      scaleY: snap.scaleY,
+      scaleZ: snap.scaleZ,
+      anchorScale: xform.valid ? xform.scale : 1,
     });
-
-    return {
-      unitRatio,
-      pxPerCm,
-      basisLabel,
-      rows,
-      sn3,
-    };
   }
 
   /**
-   * Draw the complete annotated chest photo onto any 2D canvas context.
+   * Draw the annotated chest photo onto any 2D canvas context.
+   * @param {object} opts { exportMode: boolean }
    */
-  drawBlueprintToContext(ctx, targetW, targetH, metrics) {
+  drawBlueprintToContext(ctx, targetW, targetH, metrics, opts = {}) {
+    const { exportMode = false } = opts;
     const snap = this.snapshot;
     const sx = targetW / snap.width;
     const sy = targetH / snap.height;
     const sAvg = (sx + sy) * 0.5;
     const pxPerCmScaled = metrics.pxPerCm * sAvg;
+    const xform = this._getAnchorTransform();
 
-    const mapPt = p => ({
+    const mapAnchoredPt = p => {
+      const a = applySternumAnchorTransform(p, xform);
+      return {
+        x: (this.flipH ? snap.width - a.x : a.x) * sx,
+        y: a.y * sy,
+      };
+    };
+
+    const mapRawPt = p => ({
       x: (this.flipH ? snap.width - p.x : p.x) * sx,
       y: p.y * sy,
     });
@@ -595,52 +814,68 @@ export class GuideCaptureController {
     ctx.save();
     ctx.clearRect(0, 0, targetW, targetH);
 
-    // 1. Background person photo / video frame
+    // 1. Background patient photo / frame
     ctx.save();
     if (this.flipH) {
       ctx.translate(targetW, 0);
       ctx.scale(-1, 1);
     }
     ctx.drawImage(snap.bgCanvas, 0, 0, targetW, targetH);
+
+    // Draw X-ray anatomy layer transformed cleanly with the 2-point sternum anchor
     if (this.showXray) {
+      ctx.save();
+      if (xform.valid && this.anchorsAdjusted) {
+        const oSnX = xform.origSn.x * sx;
+        const oSnY = xform.origSn.y * sy;
+        const nSnX = xform.newSn.x * sx;
+        const nSnY = xform.newSn.y * sy;
+        ctx.translate(nSnX, nSnY);
+        ctx.rotate(Math.atan2(xform.sin, xform.cos));
+        ctx.scale(xform.scale, xform.scale);
+        ctx.translate(-oSnX, -oSnY);
+      }
       ctx.drawImage(snap.xrayCanvas, 0, 0, targetW, targetH);
+      ctx.restore();
     }
     ctx.restore();
 
-    const sn = mapPt(snap.snPt);
-    const xiph = mapPt(snap.xiphPt);
-    const sh11 = mapPt(snap.sh11Pt); // Patient Left
-    const sh12 = mapPt(snap.sh12Pt); // Patient Right
-    const mclTop = mapPt(snap.mclTop);
-    const mclBot = mapPt(snap.mclBot);
+    const sn = mapAnchoredPt(snap.snPt);
+    const aol = mapAnchoredPt(snap.aolPt);
+    const xiph = mapAnchoredPt(snap.xiphPt);
+    const sh11 = mapAnchoredPt(snap.sh11Pt); // Patient Left
+    const sh12 = mapAnchoredPt(snap.sh12Pt); // Patient Right
+    const mclTop = mapAnchoredPt(snap.mclTop);
+    const mclBot = mapAnchoredPt(snap.mclBot);
 
     const patientLeftOnViewerRight = sh11.x >= sh12.x;
 
-    // 2. Anatomical Reference Lines & Real-cm Guides
+    // 2. Anatomical Reference Lines & Palpation Landmarks
     if (this.showGuides) {
-      // Midsternal Line (MSL) extending slightly past SN and xiphoid
       const dxM = xiph.x - sn.x;
       const dyM = xiph.y - sn.y;
       const lenM = Math.hypot(dxM, dyM) || 1;
       const uxM = dxM / lenM, uyM = dyM / lenM;
+      const pxM = -uyM, pyM = uxM; // perpendicular to sternum
 
       ctx.save();
+      // Midsternal Line (MSL)
       ctx.setLineDash([6 * sAvg, 5 * sAvg]);
-      ctx.strokeStyle = "rgba(103, 213, 255, 0.72)";
-      ctx.lineWidth = Math.max(1.3, 1.5 * sAvg);
+      ctx.strokeStyle = "rgba(103, 213, 255, 0.78)";
+      ctx.lineWidth = Math.max(1.4, 1.6 * sAvg);
       ctx.beginPath();
-      ctx.moveTo(sn.x - uxM * 22 * sAvg, sn.y - uyM * 22 * sAvg);
-      ctx.lineTo(xiph.x + uxM * 85 * sAvg, xiph.y + uyM * 85 * sAvg);
+      ctx.moveTo(sn.x - uxM * 20 * sAvg, sn.y - uyM * 20 * sAvg);
+      ctx.lineTo(xiph.x + uxM * 70 * sAvg, xiph.y + uyM * 70 * sAvg);
       ctx.stroke();
 
-      // Left Midclavicular Line (MCL)
-      ctx.strokeStyle = "rgba(95, 224, 192, 0.62)";
+      // Left Midclavicular Line (L-MCL)
+      ctx.strokeStyle = "rgba(95, 224, 192, 0.66)";
       ctx.beginPath();
       ctx.moveTo(mclTop.x, mclTop.y);
       ctx.lineTo(mclBot.x, mclBot.y);
       ctx.stroke();
 
-      // Precordial connecting dashed guide path (V1 -> V2 -> V3 -> V4 -> V5 -> V6)
+      // Precordial connecting guide path (V1 -> V2 -> V3 -> V4 -> V5 -> V6)
       const byId = Object.fromEntries(metrics.rows.map(r => [r.id, r]));
       const chain = ["V1", "V2", "V3", "V4", "V5", "V6"].filter(k => byId[k]);
       if (chain.length >= 2) {
@@ -649,7 +884,7 @@ export class GuideCaptureController {
         ctx.lineWidth = Math.max(1.2, 1.3 * sAvg);
         ctx.beginPath();
         chain.forEach((k, idx) => {
-          const p = mapPt(byId[k].pt);
+          const p = mapAnchoredPt(byId[k].pt);
           if (idx === 0) ctx.moveTo(p.x, p.y);
           else ctx.lineTo(p.x, p.y);
         });
@@ -657,28 +892,37 @@ export class GuideCaptureController {
       }
       ctx.restore();
 
-      // Suprasternal Notch (SN) Origin Crosshair
-      const cr = 9 * sAvg;
+      // Angle of Louis (Sternal Angle / 2nd Rib) tick mark
       ctx.save();
-      ctx.strokeStyle = "#67d5ff";
+      ctx.strokeStyle = "#facc15";
       ctx.lineWidth = Math.max(1.8, 2.0 * sAvg);
       ctx.beginPath();
-      ctx.arc(sn.x, sn.y, cr * 0.72, 0, Math.PI * 2);
-      ctx.moveTo(sn.x - cr * 1.35, sn.y);
-      ctx.lineTo(sn.x + cr * 1.35, sn.y);
-      ctx.moveTo(sn.x, sn.y - cr * 1.35);
-      ctx.lineTo(sn.x, sn.y + cr * 1.35);
+      ctx.moveTo(aol.x - pxM * 10 * sAvg, aol.y - pyM * 10 * sAvg);
+      ctx.lineTo(aol.x + pxM * 10 * sAvg, aol.y + pyM * 10 * sAvg);
       ctx.stroke();
       ctx.restore();
 
-      drawPillTag(ctx, "SN (0 cm Origin)", sn.x, Math.max(18 * sAvg, sn.y - 20 * sAvg), {
-        bg: "rgba(4, 19, 29, 0.92)",
-        border: "#67d5ff",
-        color: "#8be0ff",
-        font: `700 ${Math.round(10.5 * sAvg)}px "JetBrains Mono", ui-monospace, monospace`,
-      });
+      const aolSide = patientLeftOnViewerRight ? -1 : 1;
+      drawPillTag(
+        ctx,
+        `AoL 2nd Rib (↓${metrics.sternalAngleDownCm.toFixed(1)} cm)`,
+        aol.x + aolSide * 14 * sAvg,
+        aol.y,
+        {
+          align: aolSide < 0 ? "right" : "left",
+          bg: "rgba(24, 18, 4, 0.88)",
+          border: "rgba(250, 204, 21, 0.7)",
+          color: "#fef08a",
+          font: `600 ${Math.round(9.5 * sAvg)}px "JetBrains Mono", ui-monospace, monospace`,
+        }
+      );
 
-      // MCL label near top of line
+      // Suprasternal Notch (SN) Origin Crosshair (+ draggable handle highlight when Anchor tool active)
+      const isAnchorUI = !exportMode && this.activeTool === "anchor";
+      this._drawSternumPin(ctx, sn, "SN (0 cm)", "#67d5ff", sAvg, isAnchorUI, this.draggingPin === "sn");
+      this._drawSternumPin(ctx, xiph, "Xiphoid", "#38bdf8", sAvg, isAnchorUI, this.draggingPin === "xiph");
+
+      // MCL label
       drawPillTag(ctx, "L-MCL", mclTop.x, Math.max(18 * sAvg, mclTop.y - 12 * sAvg), {
         bg: "rgba(6, 18, 22, 0.86)",
         border: "rgba(95, 224, 192, 0.7)",
@@ -686,61 +930,60 @@ export class GuideCaptureController {
         font: `600 ${Math.round(10 * sAvg)}px "JetBrains Mono", ui-monospace, monospace`,
       });
 
-      // Key distance bracket: SN down to 4th ICS (V1/V2 level)
+      // Key distance callouts (V1/V2 4th ICS & V4 5th ICS)
       if (byId.V1 && byId.V2) {
-        const p1 = mapPt(byId.V1.pt);
-        const p2 = mapPt(byId.V2.pt);
+        const p1 = mapAnchoredPt(byId.V1.pt);
+        const p2 = mapAnchoredPt(byId.V2.pt);
         const mid12 = { x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5 };
-        drawPillTag(ctx, `↓ ${byId.V1.downSnCm.toFixed(1)} cm`, (sn.x + mid12.x) * 0.5, (sn.y + mid12.y) * 0.5, {
-          bg: "rgba(6, 11, 20, 0.86)",
-          border: "rgba(103, 213, 255, 0.55)",
+        drawPillTag(ctx, `4th ICS · ↓${byId.V1.downSnCm.toFixed(1)} cm`, mid12.x, mid12.y - 20 * sAvg, {
+          bg: "rgba(6, 11, 20, 0.88)",
+          border: "rgba(103, 213, 255, 0.6)",
           color: "#dbeafe",
-          font: `600 ${Math.round(10 * sAvg)}px "JetBrains Mono", ui-monospace, monospace`,
-        });
-
-        // V1-V2 span callout just above the midpoint
-        drawPillTag(ctx, `↔ ${byId.V2.stepCm.toFixed(1)} cm`, mid12.x, mid12.y - 18 * sAvg, {
-          bg: "rgba(6, 11, 20, 0.85)",
-          border: "rgba(250, 204, 21, 0.6)",
-          color: "#fef08a",
           font: `600 ${Math.round(9.5 * sAvg)}px "JetBrains Mono", ui-monospace, monospace`,
         });
       }
 
-      // V4 vertical drop from SN callout near MCL
       if (byId.V4) {
-        const p4 = mapPt(byId.V4.pt);
+        const p4 = mapAnchoredPt(byId.V4.pt);
         drawPillTag(ctx, `5th ICS · ↓${byId.V4.downSnCm.toFixed(1)} cm`, p4.x, Math.min(targetH - 44 * sAvg, p4.y + 26 * sAvg), {
-          bg: "rgba(6, 11, 20, 0.86)",
-          border: "rgba(95, 224, 192, 0.6)",
+          bg: "rgba(6, 11, 20, 0.88)",
+          border: "rgba(95, 224, 192, 0.65)",
           color: "#a7f3d0",
           font: `600 ${Math.round(9.5 * sAvg)}px "JetBrains Mono", ui-monospace, monospace`,
         });
       }
 
-      // Patient Anatomical Orientation Corner Badges (Zero Left/Right confusion for staff!)
+      // Patient Anatomical Orientation Corner Badges
       const leftCornerLabel = patientLeftOnViewerRight ? "PATIENT RIGHT (R)" : "PATIENT LEFT (L)";
       const rightCornerLabel = patientLeftOnViewerRight ? "PATIENT LEFT (L)" : "PATIENT RIGHT (R)";
       drawPillTag(ctx, leftCornerLabel, 12 * sAvg, 18 * sAvg, {
         align: "left",
-        bg: "rgba(6, 11, 20, 0.88)",
-        border: "rgba(148, 163, 184, 0.5)",
+        bg: "rgba(6, 11, 20, 0.9)",
+        border: "rgba(148, 163, 184, 0.55)",
         color: "#e2e8f0",
         font: `700 ${Math.round(10.5 * sAvg)}px "JetBrains Mono", ui-monospace, monospace`,
       });
       drawPillTag(ctx, rightCornerLabel, targetW - 12 * sAvg, 18 * sAvg, {
         align: "right",
-        bg: "rgba(6, 11, 20, 0.88)",
-        border: "rgba(148, 163, 184, 0.5)",
+        bg: "rgba(6, 11, 20, 0.9)",
+        border: "rgba(148, 163, 184, 0.55)",
         color: "#e2e8f0",
         font: `700 ${Math.round(10.5 * sAvg)}px "JetBrains Mono", ui-monospace, monospace`,
       });
     }
 
-    // 3. De-overlapped Clinical ECG Markers with Exact Pinpoint Crosshairs
+    // 3. De-overlapped Clinical ECG Markers
     const markers = metrics.rows.map(r => {
-      const p = mapPt(r.pt);
-      return { row: r, ax: p.x, ay: p.y, bx: p.x, by: p.y };
+      const p = mapAnchoredPt(r.pt);
+      return {
+        row: r,
+        ax: p.x,
+        ay: p.y,
+        bx: p.x,
+        by: p.y,
+        focused: !exportMode && this.focusedLeadId === r.id,
+        placed: !exportMode && this.placedIds.has(r.id),
+      };
     });
 
     const minDist = 30 * sAvg;
@@ -768,13 +1011,19 @@ export class GuideCaptureController {
       m.by = Math.max(pad + 22 * sAvg, Math.min(targetH - pad - 36 * sAvg, m.by));
     }
 
+    // Draw focused marker on top
+    markers.sort((a, b) => (a.focused ? 1 : 0) - (b.focused ? 1 : 0));
+
     for (const m of markers) {
       const col = m.row.color;
       const dist = Math.hypot(m.bx - m.ax, m.by - m.ay);
-      const rad = 13.5 * sAvg;
+      const rad = (m.focused ? 16 : 13.5) * sAvg;
+      const dimmed = !exportMode && this.focusedLeadId && !m.focused && !m.placed;
 
       ctx.save();
-      // Exact skin-contact crosshair dot
+      ctx.globalAlpha = dimmed ? 0.45 : 1.0;
+
+      // Skin-contact crosshair dot
       ctx.fillStyle = col;
       ctx.strokeStyle = "#050912";
       ctx.lineWidth = Math.max(1.5, 1.8 * sAvg);
@@ -792,47 +1041,55 @@ export class GuideCaptureController {
         ctx.stroke();
       }
 
+      // Highlight halo for currently focused bedside placement step
+      if (m.focused) {
+        ctx.strokeStyle = col;
+        ctx.lineWidth = Math.max(2.2, 2.5 * sAvg);
+        ctx.beginPath();
+        ctx.arc(m.bx, m.by, rad + 6 * sAvg, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
       // Crisp Electrode Disc
-      ctx.fillStyle = "rgba(6, 11, 20, 0.94)";
+      ctx.fillStyle = m.placed ? "rgba(6, 40, 22, 0.94)" : "rgba(6, 11, 20, 0.94)";
       ctx.beginPath();
       ctx.arc(m.bx, m.by, rad, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.strokeStyle = col;
-      ctx.lineWidth = Math.max(2.2, 2.5 * sAvg);
+      ctx.strokeStyle = m.placed ? "#4ade80" : col;
+      ctx.lineWidth = Math.max(2.2, (m.focused ? 3.2 : 2.5) * sAvg);
       ctx.stroke();
 
-      ctx.font = `700 ${Math.round(11 * sAvg)}px "JetBrains Mono", ui-monospace, monospace`;
-      ctx.fillStyle = "#ffffff";
+      ctx.font = `700 ${Math.round((m.focused ? 12 : 11) * sAvg)}px "JetBrains Mono", ui-monospace, monospace`;
+      ctx.fillStyle = m.placed ? "#bbf7d0" : "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(m.row.code, m.bx, m.by + 0.5);
+      ctx.fillText(m.placed ? `✓${m.row.code}` : m.row.code, m.bx, m.by + 0.5);
       ctx.restore();
     }
 
-    // 4. Calibration Object Segment (if drawn)
+    // 4. Calibration Object Segment (unanchored physical pixels)
     if (this.calibSegment) {
       this._drawCaliperSegment(
         ctx,
-        mapPt(this.calibSegment.a),
-        mapPt(this.calibSegment.b),
+        mapRawPt(this.calibSegment.a),
+        mapRawPt(this.calibSegment.b),
         `REF ${this.refObjCm.toFixed(2).replace(/\.00$/, "")} cm`,
         "#38bdf8",
         sAvg
       );
     }
 
-    // 5. User Interactive 2-Point Ruler Measurements (cm + mm)
+    // 5. User Interactive 2-Point Ruler Measurements
     for (const seg of this.measurements) {
-      const a = mapPt(seg.a), b = mapPt(seg.b);
+      const a = mapRawPt(seg.a), b = mapRawPt(seg.b);
       const distCm = Math.hypot(b.x - a.x, b.y - a.y) / Math.max(0.5, pxPerCmScaled);
       const label = `${distCm.toFixed(1)} cm (${Math.round(distCm * 10)} mm)`;
       this._drawCaliperSegment(ctx, a, b, label, "#facc15", sAvg);
     }
 
-    // Active drag preview
     if (this.draftSeg) {
-      const a = mapPt(this.draftSeg.a), b = mapPt(this.draftSeg.b);
+      const a = mapRawPt(this.draftSeg.a), b = mapRawPt(this.draftSeg.b);
       const distPx = Math.hypot(b.x - a.x, b.y - a.y);
       if (distPx > 4) {
         const isCal = this.activeTool === "calibrate";
@@ -844,7 +1101,7 @@ export class GuideCaptureController {
       }
     }
 
-    // 6. Real-World 10 cm Scale Bar at bottom-left
+    // 6. Real-World 10 cm Scale Bar
     if (this.showScaleBar) {
       const barCm = pxPerCmScaled * 10 > targetW * 0.48 ? 5 : 10;
       const barW = Math.max(48 * sAvg, Math.min(targetW * 0.52, barCm * pxPerCmScaled));
@@ -860,7 +1117,6 @@ export class GuideCaptureController {
       ctx.lineWidth = 1;
       ctx.stroke();
 
-      // Alternating 1 cm blocks
       const segW = barW / barCm;
       for (let i = 0; i < barCm; i++) {
         ctx.fillStyle = i % 2 === 0 ? "#67d5ff" : "#0f172a";
@@ -887,6 +1143,37 @@ export class GuideCaptureController {
     ctx.restore();
   }
 
+  _drawSternumPin(ctx, pt, label, color, sAvg, interactive, activeDrag) {
+    const cr = (interactive ? 11 : 8) * sAvg;
+    ctx.save();
+    if (interactive) {
+      ctx.fillStyle = activeDrag ? "rgba(103, 213, 255, 0.38)" : "rgba(103, 213, 255, 0.2)";
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, cr * 1.45, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.strokeStyle = activeDrag ? "#ffffff" : color;
+    ctx.lineWidth = Math.max(1.8, (activeDrag ? 2.8 : 2.1) * sAvg);
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, cr * 0.72, 0, Math.PI * 2);
+    ctx.moveTo(pt.x - cr * 1.3, pt.y);
+    ctx.lineTo(pt.x + cr * 1.3, pt.y);
+    ctx.moveTo(pt.x, pt.y - cr * 1.3);
+    ctx.lineTo(pt.x, pt.y + cr * 1.3);
+    ctx.stroke();
+    ctx.restore();
+
+    const tagY = label.startsWith("SN")
+      ? Math.max(20 * sAvg, pt.y - 22 * sAvg)
+      : pt.y + 22 * sAvg;
+    drawPillTag(ctx, interactive ? `✥ ${label}` : label, pt.x, tagY, {
+      bg: activeDrag ? "rgba(8, 38, 56, 0.96)" : "rgba(4, 19, 29, 0.92)",
+      border: activeDrag ? "#ffffff" : color,
+      color: activeDrag ? "#ffffff" : "#8be0ff",
+      font: `700 ${Math.round(10 * sAvg)}px "JetBrains Mono", ui-monospace, monospace`,
+    });
+  }
+
   _drawCaliperSegment(ctx, a, b, label, color, sAvg) {
     const dx = b.x - a.x;
     const dy = b.y - a.y;
@@ -895,7 +1182,6 @@ export class GuideCaptureController {
     const ny = (dx / len) * 6 * sAvg;
 
     ctx.save();
-    // Dark outline for high visibility over any skin/shirt tone
     ctx.strokeStyle = "rgba(4, 8, 16, 0.9)";
     ctx.lineWidth = Math.max(4, 4.4 * sAvg);
     ctx.beginPath();
@@ -908,7 +1194,6 @@ export class GuideCaptureController {
     ctx.beginPath();
     ctx.moveTo(a.x, a.y);
     ctx.lineTo(b.x, b.y);
-    // End T-ticks
     ctx.moveTo(a.x - nx, a.y - ny);
     ctx.lineTo(a.x + nx, a.y + ny);
     ctx.moveTo(b.x - nx, b.y - ny);
@@ -931,27 +1216,109 @@ export class GuideCaptureController {
     });
   }
 
+  _renderStepCard(metrics) {
+    if (!this.stepCardEl) return;
+    const rows = metrics.rows;
+    const total = rows.length;
+    const placedCount = rows.filter(r => this.placedIds.has(r.id)).length;
+    const proto = getProtocolSpec(this.snapshot.ecgMode);
+
+    if (this.stepProgressEl) {
+      this.stepProgressEl.textContent = `${placedCount} / ${total} Placed`;
+    }
+
+    if (this.limbBannerEl) {
+      const summary = this.snapshot.colorStd === "iec" ? proto.limbSummaryIec : proto.limbSummaryAha;
+      this.limbBannerEl.textContent = summary;
+      this.limbBannerEl.className = "limb-protocol-note" + (proto.limbMode === "distal" ? " distal" : " torso");
+    }
+
+    const active = rows.find(r => r.id === this.focusedLeadId) || null;
+    if (!active) {
+      const allDone = placedCount === total && total > 0;
+      this.stepBadgeEl.textContent = allDone ? "DONE" : "ALL";
+      this.stepBadgeEl.style.background = allDone ? "#22c55e" : "var(--accent)";
+      this.stepBadgeEl.style.color = "#04131d";
+      this.stepTitleEl.textContent = allDone
+        ? `All ${total} Chest Electrodes Placed`
+        : `Overview · Clinical Order: ${rows.map(r => r.code).join(" → ")}`;
+      this.stepMetricsEl.textContent = `Angle of Louis (2nd Rib): ↓ ${metrics.sternalAngleDownCm.toFixed(1)} cm below SN · Sternum: ${metrics.sternumLenCm.toFixed(1)} cm`;
+      this.stepPalpationEl.textContent = allDone
+        ? "Confirm V1/V2 are in the 4th ICS (not 2nd/3rd) and V4–V6 form a horizontal line, then verify limb leads before recording."
+        : "Click any lead row below—or click a marker on the chest photo—to step through placement in bedside order.";
+      this.stepFemaleNoteEl.hidden = true;
+      this.stepCautionEl.hidden = true;
+      if (this.btnStepPlaceNext) {
+        this.btnStepPlaceNext.textContent = allDone ? "Restart Checklist" : "Start Step 1 (V1)";
+      }
+      return;
+    }
+
+    const g = getClinicalLeadGuidance(active, { sex: this.sex, colorStd: this.snapshot.colorStd });
+    this.stepBadgeEl.textContent = `#${active.stepNumber} ${active.code}`;
+    this.stepBadgeEl.style.background = active.color;
+    this.stepBadgeEl.style.color = isLightHex(active.color) ? "#06111c" : "#ffffff";
+    this.stepTitleEl.textContent = `${active.name.split("—")[1]?.trim() || active.id} (${this.snapshot.colorStd === "iec" ? "AHA" : "IEC"}: ${g.altCode})`;
+    this.stepMetricsEl.textContent = `↓ SN: ${active.downSnCm.toFixed(1)} cm · Midline: ${active.latCm.toFixed(1)} cm ${active.side} · ${active.stepText}`;
+    this.stepPalpationEl.textContent = g.palpation;
+
+    if (g.femaleNote) {
+      this.stepFemaleNoteEl.hidden = false;
+      this.stepFemaleNoteEl.textContent = `Female Placement: ${g.femaleNote}`;
+    } else {
+      this.stepFemaleNoteEl.hidden = true;
+    }
+
+    this.stepCautionEl.hidden = false;
+    this.stepCautionEl.textContent = `Avoid: ${g.caution}`;
+
+    if (this.btnStepPlaceNext) {
+      const isLastUnplaced = placedCount >= total - 1 && !this.placedIds.has(active.id);
+      this.btnStepPlaceNext.textContent = isLastUnplaced ? `✓ Finish ${active.code}` : `✓ Placed ${active.code} → Next`;
+    }
+  }
+
   render() {
     if (!this.snapshot) return;
     const metrics = this.computeMetrics();
-    this.drawBlueprintToContext(this.ctx, this.snapshot.width, this.snapshot.height, metrics);
+    this.drawBlueprintToContext(this.ctx, this.snapshot.width, this.snapshot.height, metrics, { exportMode: false });
 
-    // Update live scale & summary readouts
-    this.scaleBadgeEl.textContent = `${metrics.pxPerCm.toFixed(1)} px/cm · ${this.snapshot.leadPreset}-Lead (${this.snapshot.colorStd.toUpperCase()})`;
-    this.summaryEl.textContent = `Calibrated via ${metrics.basisLabel}. All measurements referenced from Suprasternal Notch (SN) & Midsternal Line.`;
+    const proto = getProtocolSpec(this.snapshot.ecgMode);
+    const anchorTag = this.anchorsAdjusted ? " · Sternum Anchored" : "";
+    this.scaleBadgeEl.textContent = `${metrics.pxPerCm.toFixed(1)} px/cm · ${proto.badge} (${this.snapshot.colorStd.toUpperCase()})${anchorTag}`;
+    this.summaryEl.textContent = `Calibrated via ${metrics.basisLabel}. Angle of Louis (2nd rib) ≈ ${metrics.sternalAngleDownCm.toFixed(1)} cm below SN.`;
 
-    // Render clinical measurement table
+    this._renderStepCard(metrics);
+
+    // Render clinical measurement table in bedside sequence
     this.tableBody.innerHTML = "";
     for (const row of metrics.rows) {
       const tr = document.createElement("tr");
+      const isFocused = this.focusedLeadId === row.id;
+      const isPlaced = this.placedIds.has(row.id);
+      if (isFocused) tr.classList.add("is-focused");
+      if (isPlaced) tr.classList.add("is-placed");
 
       const tdCode = document.createElement("td");
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.className = "tbl-place-chk";
+      chk.checked = isPlaced;
+      chk.title = `Mark ${row.code} placed`;
+      chk.addEventListener("click", e => {
+        e.stopPropagation();
+        if (chk.checked) this.placedIds.add(row.id);
+        else this.placedIds.delete(row.id);
+        this.render();
+      });
+
       const badge = document.createElement("span");
       badge.className = "tbl-lead-badge";
       badge.style.background = row.color;
       badge.style.color = isLightHex(row.color) ? "#06111c" : "#ffffff";
-      badge.textContent = row.code;
-      tdCode.appendChild(badge);
+      badge.textContent = `${row.stepNumber}. ${row.code}`;
+      tdCode.className = "lead-code-cell";
+      tdCode.append(chk, badge);
 
       const tdDown = document.createElement("td");
       tdDown.className = "num";
@@ -970,17 +1337,53 @@ export class GuideCaptureController {
       tdLand.textContent = row.landmark;
 
       tr.append(tdCode, tdDown, tdLat, tdStep, tdLand);
+      tr.addEventListener("click", () => {
+        this.focusedLeadId = this.focusedLeadId === row.id ? null : row.id;
+        this.render();
+      });
       this.tableBody.appendChild(tr);
     }
   }
 
   /**
-   * Generate a complete high-resolution standalone clinical blueprint sheet (1800 x 1220 PNG)
-   * combining the annotated patient chest image + full cm measurement table + placement checklist.
+   * Generate a high-resolution standalone clinical blueprint sheet (1800 x 1220 PNG)
+   * in either ink-saving light theme (ideal for clinical printing) or dark screen theme.
    */
-  buildDetailedSheetCanvas() {
+  buildDetailedSheetCanvas(opts = {}) {
+    const light = opts.light ?? false;
     const snap = this.snapshot;
     const metrics = this.computeMetrics();
+    const proto = getProtocolSpec(snap.ecgMode);
+
+    const pal = light
+      ? {
+          bg: "#ffffff",
+          headerBg: "#f1f5f9",
+          cardBg: "#f8fafc",
+          tblHeadBg: "#e2e8f0",
+          stripeBg: "rgba(15, 23, 42, 0.035)",
+          border: "#cbd5e1",
+          ink: "#0f172a",
+          muted: "#475569",
+          accent: "#0369a1",
+          stepInk: "#0369a1",
+          footBg: "#f1f5f9",
+          imgBg: "#0a101b",
+        }
+      : {
+          bg: "#070c14",
+          headerBg: "#0e1624",
+          cardBg: "#0e1624",
+          tblHeadBg: "#132033",
+          stripeBg: "rgba(255, 255, 255, 0.025)",
+          border: "#22324a",
+          ink: "#eef3fa",
+          muted: "#93a2bd",
+          accent: "#67d5ff",
+          stepInk: "#8be0ff",
+          footBg: "#0b1220",
+          imgBg: "#0a101b",
+        };
 
     const sheetW = 1800;
     const sheetH = 1220;
@@ -989,49 +1392,52 @@ export class GuideCaptureController {
     out.height = sheetH;
     const ctx = out.getContext("2d");
 
-    // Clean clinical dark navy backdrop
-    ctx.fillStyle = "#070c14";
+    ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, sheetW, sheetH);
 
-    // Top Header Bar
-    ctx.fillStyle = "#0e1624";
+    // Header Bar
+    ctx.fillStyle = pal.headerBg;
     ctx.fillRect(0, 0, sheetW, 92);
-    ctx.fillStyle = "#1f2e45";
+    ctx.fillStyle = pal.border;
     ctx.fillRect(0, 91, sheetW, 1);
 
-    ctx.fillStyle = "#67d5ff";
+    ctx.fillStyle = pal.accent;
     ctx.font = '700 13px "JetBrains Mono", ui-monospace, monospace';
-    ctx.fillText("CARDIOX-RAY · MEASURABLE ECG ELECTRODE PLACEMENT BLUEPRINT", 36, 32);
+    ctx.fillText("CARDIOX-RAY · BEDSIDE ECG ELECTRODE PLACEMENT SHEET", 36, 32);
 
-    ctx.fillStyle = "#eef3fa";
-    ctx.font = '700 26px "Inter", system-ui, sans-serif';
-    ctx.fillText(`${snap.leadPreset}-Electrode Torso Placement Map (${snap.colorStd.toUpperCase()} Standard)`, 36, 68);
+    ctx.fillStyle = pal.ink;
+    ctx.font = '700 24px "Inter", system-ui, sans-serif';
+    ctx.fillText(`${proto.title} (${snap.colorStd.toUpperCase()})`, 36, 68);
 
     const tsStr = snap.timestamp.toLocaleString(undefined, {
       year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit",
     });
     ctx.textAlign = "right";
-    ctx.fillStyle = "#93a2bd";
-    ctx.font = '500 14px "JetBrains Mono", ui-monospace, monospace';
-    ctx.fillText(`Captured: ${tsStr} · Posture: ${snap.posture === "supine" ? "Supine" : "Standing"}`, sheetW - 36, 38);
-    ctx.fillStyle = "#67d5ff";
+    ctx.fillStyle = pal.muted;
+    ctx.font = '500 13.5px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillText(
+      `Captured: ${tsStr} · ${snap.posture === "supine" ? "Supine" : "Standing"} · ${this.sex === "female" ? "Female" : "Male"}${this.anchorsAdjusted ? " · Sternum Anchored" : ""}`,
+      sheetW - 36,
+      36
+    );
+    ctx.fillStyle = pal.accent;
     ctx.fillText(`Scale: ${metrics.basisLabel}`, sheetW - 36, 66);
     ctx.textAlign = "left";
 
-    // Left Panel: Annotated Patient Chest Image (preserves aspect ratio cleanly inside 920 x 1020 box)
+    // Left Panel: Annotated Patient Chest Image
     const imgBoxX = 36;
-    const imgBoxY = 114;
-    const imgBoxW = 920;
-    const imgBoxH = 1020;
+    const imgBoxY = 112;
+    const imgBoxW = 900;
+    const imgBoxH = 1024;
 
-    drawRoundedRect(ctx, imgBoxX, imgBoxY, imgBoxW, imgBoxH, 16);
-    ctx.fillStyle = "#0a101b";
+    drawRoundedRect(ctx, imgBoxX, imgBoxY, imgBoxW, imgBoxH, 14);
+    ctx.fillStyle = pal.imgBg;
     ctx.fill();
-    ctx.strokeStyle = "#22324a";
+    ctx.strokeStyle = pal.border;
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    const padIn = 14;
+    const padIn = 12;
     const maxW = imgBoxW - padIn * 2;
     const maxH = imgBoxH - padIn * 2;
     const imgAr = snap.width / snap.height;
@@ -1047,7 +1453,7 @@ export class GuideCaptureController {
     const imgBuf = document.createElement("canvas");
     imgBuf.width = Math.round(drawW);
     imgBuf.height = Math.round(drawH);
-    this.drawBlueprintToContext(imgBuf.getContext("2d"), imgBuf.width, imgBuf.height, metrics);
+    this.drawBlueprintToContext(imgBuf.getContext("2d"), imgBuf.width, imgBuf.height, metrics, { exportMode: true });
 
     ctx.save();
     drawRoundedRect(ctx, drawX, drawY, drawW, drawH, 10);
@@ -1055,133 +1461,170 @@ export class GuideCaptureController {
     ctx.drawImage(imgBuf, drawX, drawY, drawW, drawH);
     ctx.restore();
 
-    // Right Panel: Step-by-Step Tape Guide + Complete Measurement Table
-    const rX = 984;
-    const rY = 114;
+    // Right Panel
+    const rX = 964;
+    const rY = 112;
     const rW = sheetW - rX - 36;
 
-    // 1. Quick Physical Measuring Guide Box
-    drawRoundedRect(ctx, rX, rY, rW, 148, 14);
-    ctx.fillStyle = "#0e1624";
+    // 1. Clinical Bedside Steps Card
+    const guideH = this.sex === "female" ? 176 : 152;
+    drawRoundedRect(ctx, rX, rY, rW, guideH, 14);
+    ctx.fillStyle = pal.cardBg;
     ctx.fill();
-    ctx.strokeStyle = "#22324a";
+    ctx.strokeStyle = pal.border;
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    ctx.fillStyle = "#67d5ff";
+    ctx.fillStyle = pal.accent;
     ctx.font = '700 13px "JetBrains Mono", ui-monospace, monospace';
-    ctx.fillText("HOW TO MEASURE & PLACE ON THE CHEST", rX + 20, rY + 28);
+    ctx.fillText("BEDSIDE PLACEMENT PROTOCOL (FOLLOW STEP ORDER)", rX + 20, rY + 28);
 
     const steps = [
-      "1. Palpate the Suprasternal Notch (SN) — the hollow dip at top center of breastbone.",
-      "2. Measure straight down the Midsternal Line (↓ SN) to locate the 4th & 5th spaces.",
-      "3. Place V1 & V2 across the sternum, then follow curved chest-wall tape steps to V6.",
-      "4. Confirm every precordial lead over its target rib / intercostal space by palpation.",
+      `1. Palpate Suprasternal Notch (SN), then slide ↓${metrics.sternalAngleDownCm.toFixed(1)} cm to Angle of Louis (2nd rib).`,
+      "2. Count down 2 spaces to 4th ICS for V1 (R sternal edge) & V2 (L sternal edge).",
+      "3. Place V4 FIRST (5th ICS on L-MCL), then place V3 strictly midway between V2 and V4.",
+      "4. Place V6 horizontal with V4 at mid-axillary line, then V5 midway between V4 & V6.",
     ];
-    ctx.fillStyle = "#dbe5f4";
-    ctx.font = '500 14.5px "Inter", system-ui, sans-serif';
+    if (this.sex === "female") {
+      steps.push("5. Female patient: lift left breast gently—place V4–V6 on chest wall in inframammary crease.");
+    }
+    ctx.fillStyle = pal.ink;
+    ctx.font = '500 14px "Inter", system-ui, sans-serif';
     steps.forEach((line, i) => {
       ctx.fillText(line, rX + 20, rY + 56 + i * 24);
     });
 
     // 2. Measurements Table Card
-    const tblY = rY + 168;
-    const tblH = 852;
+    const hasDistalLimbBox = proto.limbMode === "distal";
+    const limbBoxH = hasDistalLimbBox ? 112 : 0;
+    const tblY = rY + guideH + 14;
+    const tblH = 1024 - guideH - 14 - (hasDistalLimbBox ? limbBoxH + 14 : 0);
+
     drawRoundedRect(ctx, rX, tblY, rW, tblH, 14);
-    ctx.fillStyle = "#0e1624";
+    ctx.fillStyle = pal.cardBg;
     ctx.fill();
-    ctx.strokeStyle = "#22324a";
+    ctx.strokeStyle = pal.border;
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    ctx.fillStyle = "#93a2bd";
+    ctx.fillStyle = pal.muted;
     ctx.font = '700 13px "JetBrains Mono", ui-monospace, monospace';
-    ctx.fillText("ELECTRODE COORDINATES (REAL-WORLD CM)", rX + 20, tblY + 30);
+    ctx.fillText("CHEST ELECTRODE COORDINATES (CLINICAL ORDER · REAL CM)", rX + 20, tblY + 28);
 
-    // Table Header
-    const headY = tblY + 62;
-    ctx.fillStyle = "#132033";
-    ctx.fillRect(rX + 12, headY - 20, rW - 24, 34);
+    const headY = tblY + 58;
+    ctx.fillStyle = pal.tblHeadBg;
+    ctx.fillRect(rX + 12, headY - 19, rW - 24, 32);
 
     const cols = {
       lead: rX + 20,
-      down: rX + 96,
-      lat: rX + 194,
-      step: rX + 310,
-      land: rX + 510,
+      down: rX + 114,
+      lat: rX + 210,
+      step: rX + 324,
+      land: rX + 528,
     };
 
-    ctx.fillStyle = "#93a2bd";
+    ctx.fillStyle = pal.muted;
     ctx.font = '700 12px "JetBrains Mono", ui-monospace, monospace';
-    ctx.fillText("LEAD", cols.lead, headY);
+    ctx.fillText("STEP / LEAD", cols.lead, headY);
     ctx.fillText("↓ FROM SN", cols.down, headY);
     ctx.fillText("MIDLINE", cols.lat, headY);
     ctx.fillText("TAPE STEP", cols.step, headY);
-    ctx.fillText("ANATOMICAL LANDMARK", cols.land, headY);
+    ctx.fillText("PALPATION LANDMARK", cols.land, headY);
 
-    const rowH = Math.min(72, Math.floor((tblH - 108) / Math.max(1, metrics.rows.length)));
+    const rowH = Math.min(78, Math.floor((tblH - 96) / Math.max(1, metrics.rows.length)));
     metrics.rows.forEach((row, idx) => {
-      const yTop = headY + 18 + idx * rowH;
+      const yTop = headY + 16 + idx * rowH;
       const yMid = yTop + rowH * 0.5;
 
       if (idx % 2 === 1) {
-        ctx.fillStyle = "rgba(255, 255, 255, 0.025)";
+        ctx.fillStyle = pal.stripeBg;
         ctx.fillRect(rX + 12, yTop, rW - 24, rowH);
       }
 
-      // Colored Lead Pill
-      drawRoundedRect(ctx, cols.lead, yMid - 14, 54, 28, 7);
+      drawRoundedRect(ctx, cols.lead, yMid - 14, 76, 28, 7);
       ctx.fillStyle = row.color;
       ctx.fill();
       ctx.fillStyle = isLightHex(row.color) ? "#06111c" : "#ffffff";
-      ctx.font = '700 14px "JetBrains Mono", ui-monospace, monospace';
+      ctx.font = '700 13.5px "JetBrains Mono", ui-monospace, monospace';
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(row.code, cols.lead + 27, yMid + 1);
+      ctx.fillText(`${row.stepNumber}. ${row.code}`, cols.lead + 38, yMid + 1);
       ctx.textAlign = "left";
 
-      ctx.fillStyle = "#eef3fa";
-      ctx.font = '600 15px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillStyle = pal.ink;
+      ctx.font = '600 14.5px "JetBrains Mono", ui-monospace, monospace';
       ctx.fillText(`${row.downSnCm.toFixed(1)} cm`, cols.down, yMid);
       ctx.fillText(`${row.latCm.toFixed(1)} cm ${row.side}`, cols.lat, yMid);
 
-      ctx.fillStyle = "#8be0ff";
-      ctx.font = '500 13.5px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillStyle = pal.stepInk;
+      ctx.font = '500 13px "JetBrains Mono", ui-monospace, monospace';
       ctx.fillText(row.stepText, cols.step, yMid);
 
-      // Wrap landmark text cleanly without reordering words
-      ctx.fillStyle = "#cbd5e1";
-      ctx.font = '400 13px "Inter", system-ui, sans-serif';
+      ctx.fillStyle = pal.muted;
+      ctx.font = '400 12.5px "Inter", system-ui, sans-serif';
       const maxLandW = rX + rW - 22 - cols.land;
-      const words = row.landmark.split(" ");
-      let line1 = "", line2 = "";
-      for (const w of words) {
-        const test = line1 ? `${line1} ${w}` : w;
-        if (!line2 && ctx.measureText(test).width <= maxLandW) {
-          line1 = test;
-        } else {
-          line2 = line2 ? `${line2} ${w}` : w;
-        }
-      }
-      if (line2) {
-        ctx.fillText(line1, cols.land, yMid - 8);
-        ctx.fillText(line2, cols.land, yMid + 10);
+      const lines = wrapTextLines(ctx, row.landmark, maxLandW, 2);
+      if (lines.length === 2) {
+        ctx.fillText(lines[0], cols.land, yMid - 8);
+        ctx.fillText(lines[1], cols.land, yMid + 10);
       } else {
-        ctx.fillText(line1, cols.land, yMid);
+        ctx.fillText(lines[0] || "", cols.land, yMid);
       }
       ctx.textBaseline = "alphabetic";
     });
 
+    // 3. Standard Resting 12-Lead Distal Limb Electrodes Card
+    if (hasDistalLimbBox) {
+      const lY = tblY + tblH + 14;
+      drawRoundedRect(ctx, rX, lY, rW, limbBoxH, 14);
+      ctx.fillStyle = pal.cardBg;
+      ctx.fill();
+      ctx.strokeStyle = pal.border;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = pal.accent;
+      ctx.font = '700 12.5px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillText("STANDARD 12-LEAD DISTAL LIMB ELECTRODES (DO NOT PLACE ON TORSO)", rX + 20, lY + 26);
+
+      const halfW = (rW - 48) * 0.5;
+      DISTAL_LIMB_LEADS.forEach((limb, idx) => {
+        const colX = rX + 20 + (idx % 2) * (halfW + 12);
+        const rowY = lY + 56 + Math.floor(idx / 2) * 32;
+        const code = snap.colorStd === "iec" ? limb.iec : limb.id;
+        const color = snap.colorStd === "iec" ? limb.iecColor : limb.ahaColor;
+
+        drawRoundedRect(ctx, colX, rowY - 12, 38, 22, 5);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.strokeStyle = pal.border;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.fillStyle = isLightHex(color) ? "#06111c" : "#ffffff";
+        ctx.font = '700 12px "JetBrains Mono", ui-monospace, monospace';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(code, colX + 19, rowY);
+        ctx.textAlign = "left";
+
+        ctx.fillStyle = pal.ink;
+        ctx.font = '400 12.5px "Inter", system-ui, sans-serif';
+        ctx.fillText(limb.site, colX + 46, rowY);
+        ctx.textBaseline = "alphabetic";
+      });
+    }
+
     // Bottom Disclaimer Strip
-    ctx.fillStyle = "#0b1220";
+    ctx.fillStyle = pal.footBg;
     ctx.fillRect(0, sheetH - 56, sheetW, 56);
-    ctx.fillStyle = "#1f2e45";
+    ctx.fillStyle = pal.border;
     ctx.fillRect(0, sheetH - 56, sheetW, 1);
 
-    ctx.fillStyle = "#93a2bd";
-    ctx.font = '600 13px "Inter", system-ui, sans-serif';
+    ctx.fillStyle = pal.muted;
+    ctx.font = '600 12.5px "Inter", system-ui, sans-serif';
     ctx.fillText(
-      "EDUCATIONAL VISUALIZATION & PLACEMENT AID ONLY — Measurements are proportional estimates calibrated from the selected reference. Always verify real ECG electrode positions by manual rib and intercostal palpation.",
+      "PLACEMENT AID ONLY — Measurements are calibrated estimates. Always confirm the 4th & 5th intercostal spaces by manual rib palpation (Angle of Louis = 2nd rib) before clinical ECG recording.",
       36,
       sheetH - 23
     );
@@ -1191,7 +1634,7 @@ export class GuideCaptureController {
 
   downloadDetailedPng() {
     if (!this.snapshot) return;
-    const sheet = this.buildDetailedSheetCanvas();
+    const sheet = this.buildDetailedSheetCanvas({ light: this.lightPrint });
     const d = this.snapshot.timestamp;
     const pad2 = n => String(n).padStart(2, "0");
     const fname = `cardio-xray-ecg-guide-${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}.png`;
@@ -1218,7 +1661,7 @@ export class GuideCaptureController {
 
   printSheet() {
     if (!this.snapshot) return;
-    const sheet = this.buildDetailedSheetCanvas();
+    const sheet = this.buildDetailedSheetCanvas({ light: this.lightPrint });
     const dataUrl = sheet.toDataURL("image/png");
     if (this.printImg) {
       this.printImg.onload = () => {

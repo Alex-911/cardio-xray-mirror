@@ -1,15 +1,16 @@
-# CardioX-Ray — Live Thoracic Anatomy & ECG Lead Scanner
+# CardioX-Ray — Bedside ECG Electrode Placement Guide
 
-A 100% client-side browser AR anatomy app inspired by X-Ray Mirror, built with **Three.js**, **MediaPipe Tasks Vision (PoseLandmarker + HandLandmarker)**, and custom physiological GLSL shaders.
+A 100% client-side, privacy-first browser AR ECG placement assistant built with **Three.js**, **MediaPipe Tasks Vision (PoseLandmarker + HandLandmarker)**, and custom physiological GLSL shaders.
 
-## Features
-- **Live Camera & Interactive 3D Demo Mode:** Switch between **Front (Mirror)** and **Rear (Scan Patient)** cameras, or click **Launch 3D Demo** (also via `#demo`) for full 360° orbit and zoom without a webcam.
-- **Physiological 3D Thoracic Anatomy:** Real CT-reconstructed meshes (**Beating Heart** with separate atria, ventricles, and great vessels/coronaries; **Breathing Lungs** & trachea; **Rib Cage** with 24 ribs, costal cartilages, sternum, and clavicles; **Thoracic Spine**; and **Torso Outline**).
-- **8-Electrode & 10-Electrode (12-Lead) ECG Markers:** Surface-snapped 3D electrode pads and unmirrored 2D callout badges for **V1–V6 + RA, LA** (8-electrode torso default) plus optional **RL, LL** (10-electrode / 12-lead toggle), with **AHA & IEC** clinical color-code switching and step-by-step intercostal landmark guidance.
-- **Standing/Sitting & Supine (Lying Flat) Support:** Continuous in-plane torso roll alignment, supine pitch stabilization, and 7-axis chest calibration sliders (`Size`, `Width`, `Height`, `Depth`, `X/Y/Z`, `Roll`).
-- **X-Ray & Solid Rendering + Reveal Cuts:** Fresnel additive X-ray mode with systolic heart-pulse glow, clinical Solid mode, split chest reveal cuts, fingertip/cursor X-ray lens, and a synchronized simulated Lead II ECG waveform strip.
+## Bedside Features
+- **Bedside-First Scanning Defaults:** Launches ready for **Rear (Patient)** camera and **Supine (Lying)** posture with **Standard Resting 12-Lead** (`V1–V6` chest + distal limb reminder), **10-Torso (Mason-Likar)**, and **8-Torso** protocol switching, plus **AHA & IEC** color standards and **Male / Female** patient placement notes (including inframammary crease guidance for `V4–V6`).
+- **Live Capture Readiness Gate & Auto-Capture:** Real-time viewfinder indicators for **Torso Framing**, **Square Camera Angle** (`|yaw| ≤ 16°`, `|pitch| ≤ 16°`), and **Anti-Shake Steadiness** (1€ landmark filter + handheld damper), with optional 1.5-second hands-free auto-capture and one-handed mobile bottom dock.
+- **2-Point Post-Capture Sternum Anchoring:** Drag the **Suprasternal Notch (SN)** and **Xiphoid** pins directly onto the patient's visible sternum on the captured chest photo to re-anchor all precordial leads, the **Angle of Louis (2nd rib)** landmark, and the **Left Midclavicular Line (L-MCL)**.
+- **Clinical Bedside Sequence & Checklist:** Guides electrode placement in real clinical order (**`V1 → V2 → V4 → V3 → V6 → V5`**) with palpation cues, common-error warnings, check-off tracking, optional Web Speech API voice readout, and a **Verify Placed Pads** crosshair overlay mode.
+- **Measurable Blueprint & Ink-Saver Print Sheet:** Calibrate real-world `cm` by Patient Height + Sex, Measured Shoulder Width, or a 2-Point Reference Object (credit/ID card or ruler), measure arbitrary distances with the interactive cm/mm caliper, and export a high-resolution PNG or ink-saving light-theme printable clinical sheet.
+- **3D Practice Demo & Anatomy Reference:** Switch to **3D Practice Demo** (`#demo`) or open the collapsible **Anatomy Reference & Demo Vitals** drawer for beating heart, breathing lungs, rib cage, reveal cuts, and optional simulated demo ECG trace.
 
-## Running Locally
+## Running Locally & Testing
 Serve the project directory with any static HTTP server (required for ES modules and binary mesh fetching):
 
 ```bash
@@ -18,8 +19,14 @@ python3 -m http.server 8181
 
 Then open `http://localhost:8181` (or `http://localhost:8181/#demo`).
 
+Run the clinical calculation & stabilizer unit tests:
+
+```bash
+node --test tests/clinical.test.mjs
+```
+
 ## Medical Disclaimer
-**Educational visualization only.** The 3D anatomy is an adult reference dataset scaled to tracked body proportions—not a patient scan or diagnostic device. Always confirm real clinical ECG electrode placement by manual rib and intercostal space palpation.
+**Placement aid & educational visualization only.** Measurements are proportional estimates calibrated from camera tracking, sternum anchoring, and the selected reference—not a medical scan or diagnostic device. Always confirm the 4th and 5th intercostal spaces by manual rib palpation (Angle of Louis = 2nd rib) before clinical ECG recording.
 
 ## 3D Anatomy Attribution (CC BY-SA 4.0)
 Thoracic anatomical meshes in `assets/thorax_meshes.bin` are simplified adaptations of the male atlas from **Z-Anatomy** (https://www.z-anatomy.com/, derived from **BodyParts3D**, © The Database Center for Life Science (DBCLS), Japan), licensed under **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)**. See [THIRD-PARTY-NOTICES.txt](./THIRD-PARTY-NOTICES.txt) for complete credits.

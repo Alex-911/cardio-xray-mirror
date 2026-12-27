@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>CardioX-Ray — Live Thoracic Anatomy &amp; ECG Lead Scanner</title>
-  <meta name="description" content="Real-time browser AR thoracic scanner showing a beating 3D heart, breathing lungs, rib cage, and guided 8- and 10-electrode ECG lead placement markers.">
+  <title>CardioX-Ray — Bedside ECG Electrode Placement Guide</title>
+  <meta name="description" content="On-device bedside ECG electrode placement assistant with live camera stabilization, 2-point sternum anchoring, real-world cm measurements, and step-by-step clinical palpation guidance.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070c14'/%3E%3Cpath d='M8 34h12l5-14 7 28 6-18 4 4h14' fill='none' stroke='%2367d5ff' stroke-width='4.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='20' r='4.5' fill='%23ff5568'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <div class="app-shell">
-    <main class="stage-column" aria-label="Live X-Ray Stage">
-      <div class="stage" id="stage" data-mirrored="true">
+    <main class="stage-column" aria-label="Live Patient ECG Scanner Stage">
+      <div class="stage" id="stage" data-mirrored="false">
         <div class="stage-viewport" id="stageViewport">
           <video id="video" width="1280" height="720" playsinline muted autoplay aria-hidden="true"></video>
           <img id="photoStage" alt="" hidden aria-hidden="true">
@@ -23,14 +23,12 @@
         <div class="stage-topbar" id="stageTopbar" hidden>
           <div class="stage-pill-group">
             <span class="status-dot" id="statusDot" aria-hidden="true"></span>
-            <span id="stageModeBadge">Demo</span>
-            <span class="stability-chip" id="stabilityChip" hidden>Stabilizing…</span>
+            <span id="stageModeBadge">Patient Scan</span>
+            <span class="stability-chip" id="stabilityChip" hidden>Scanning…</span>
           </div>
           <div class="stage-actions">
-            <button type="button" class="stage-btn stage-btn-capture" id="btnCaptureGuide" disabled title="Capture a detailed measurable ECG electrode placement blueprint">Capture ECG Guide</button>
-            <button type="button" class="stage-btn" id="btnFreeze" hidden title="Freeze or resume the live video feed">Freeze</button>
-            <button type="button" class="stage-btn" id="btnSwitchCam" title="Switch between front mirror and rear patient camera">
-              <span id="camLabel">Front (Mirror)</span>
+            <button type="button" class="stage-btn" id="btnSwitchCam" title="Switch between rear patient camera and front mirror">
+              <span id="camLabel">Rear (Patient)</span>
             </button>
             <button type="button" class="stage-btn" id="btnFullscreen" title="Toggle fullscreen scanner">Fullscreen</button>
             <button type="button" class="stage-btn" id="btnResetOrbit" hidden>Reset View</button>
@@ -38,19 +36,37 @@
           </div>
         </div>
 
-        <!-- Synchronized compact live ECG monitor trace -->
+        <!-- Live Capture Readiness Gate (Torso / Square Angle / Steady) -->
+        <div class="readiness-bar" id="readinessBar" hidden aria-live="polite">
+          <span class="ready-pill" id="chkReadyFrame">No Torso</span>
+          <span class="ready-pill" id="chkReadyAngle">Angle —</span>
+          <span class="ready-pill" id="chkReadySteady">Steady —</span>
+        </div>
+
+        <!-- One-Handed Bedside Bottom Action Dock -->
+        <div class="stage-bottom-dock" id="stageBottomDock" hidden>
+          <button type="button" class="dock-btn" id="btnFreeze" hidden title="Freeze or resume the live video feed">Freeze</button>
+          <button type="button" class="dock-btn dock-btn-capture" id="btnCaptureGuide" disabled title="Capture frozen chest photo with 2-point sternum anchor &amp; cm table">
+            <span id="captureBtnLabel">Capture Placement Guide</span>
+            <span class="countdown-badge" id="captureCountdown" hidden>1.5s</span>
+          </button>
+          <button type="button" class="dock-btn" id="btnAutoCapture" hidden aria-pressed="false" title="Automatically capture once torso is aligned, square, and steady">Auto</button>
+          <button type="button" class="dock-btn" id="btnVerifyMode" hidden aria-pressed="false" title="Hide 3D anatomy fill so you can verify stuck electrodes through target rings">Verify Pads</button>
+        </div>
+
+        <!-- Optional Simulated ECG Trace (off by default in bedside mode; enabled in Anatomy Reference) -->
         <div class="ecg-strip-card" id="ecgStripCard" hidden>
           <div class="ecg-strip-head">
-            <span class="ecg-lead-tag">LEAD II · SIMULATED</span>
+            <span class="ecg-lead-tag">DEMO SIMULATED · NOT PATIENT ECG</span>
             <span class="ecg-bpm-readout">
               <span class="pulse-indicator" id="pulseIndicator" aria-hidden="true"></span>
               <strong id="bpmDisplay">72</strong> <small>BPM</small>
             </span>
           </div>
-          <canvas id="ecgCanvas" width="248" height="58" aria-label="Simulated Lead II ECG waveform synchronized to the beating heart"></canvas>
+          <canvas id="ecgCanvas" width="248" height="58" aria-label="Simulated Lead II ECG waveform for educational demo"></canvas>
         </div>
 
-        <!-- Active ECG electrode callout bar at bottom-right of stage -->
+        <!-- Active ECG electrode callout bar -->
         <div class="active-lead-hud" id="activeLeadHud" hidden>
           <span class="lead-swatch" id="activeLeadSwatch" aria-hidden="true"></span>
           <div class="active-lead-copy">
@@ -59,65 +75,89 @@
           </div>
         </div>
 
-        <!-- Start / Intro Overlay -->
+        <!-- Bedside-First Start / Setup Overlay -->
         <div class="intro-overlay" id="intro">
           <div class="intro-content">
-            <p class="intro-eyebrow">ON-DEVICE CLIENT-SIDE AR ANATOMY</p>
-            <h2 class="intro-title">CardioX-Ray Mirror</h2>
+            <p class="intro-eyebrow">ON-DEVICE BEDSIDE ECG PLACEMENT AID</p>
+            <h2 class="intro-title">CardioX-Ray ECG Guide</h2>
             <p class="intro-desc">
-              Scan a person's torso live to visualize a beating 3D heart, breathing lungs, and anatomical rib cage—with guided 8- and 10-electrode ECG placement markers.
+              Point the rear camera squarely over the patient's chest to capture a stabilized photo, anchor the Suprasternal Notch, and place electrodes step-by-step in clinical order (<strong>V1 → V2 → V4 → V3 → V6 → V5</strong>).
             </p>
 
             <div class="intro-quick-setup">
               <div class="quick-field">
-                <span class="quick-label">Camera</span>
-                <div class="seg" role="group" aria-label="Camera perspective">
-                  <button type="button" data-cam="user" aria-pressed="true">Front (Mirror)</button>
-                  <button type="button" data-cam="environment" aria-pressed="false">Rear (Scan Patient)</button>
+                <span class="quick-label">ECG Protocol</span>
+                <div class="seg" role="group" aria-label="ECG electrode protocol">
+                  <button type="button" data-ecgmode="12-std" aria-pressed="true">12-Lead Std</button>
+                  <button type="button" data-ecgmode="10-torso" aria-pressed="false">10-Torso (ML)</button>
+                  <button type="button" data-ecgmode="8-torso" aria-pressed="false">8-Torso</button>
                 </div>
               </div>
+
               <div class="quick-field">
-                <span class="quick-label">Posture</span>
+                <span class="quick-label">Patient &amp; Lead Code</span>
+                <div class="quick-dual">
+                  <div class="seg" role="group" aria-label="Patient sex for anatomical placement notes">
+                    <button type="button" data-sex="male" aria-pressed="true">Male</button>
+                    <button type="button" data-sex="female" aria-pressed="false">Female</button>
+                  </div>
+                  <div class="seg" role="group" aria-label="ECG color coding standard">
+                    <button type="button" data-std="aha" aria-pressed="true">AHA</button>
+                    <button type="button" data-std="iec" aria-pressed="false">IEC</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="quick-field">
+                <span class="quick-label">Camera</span>
+                <div class="seg" role="group" aria-label="Camera perspective">
+                  <button type="button" data-cam="environment" aria-pressed="true">Rear (Patient)</button>
+                  <button type="button" data-cam="user" aria-pressed="false">Front (Mirror)</button>
+                </div>
+              </div>
+
+              <div class="quick-field">
+                <span class="quick-label">Patient Posture</span>
                 <div class="seg" role="group" aria-label="Subject posture">
-                  <button type="button" data-posture="standing" aria-pressed="true">Standing / Sitting</button>
-                  <button type="button" data-posture="supine" aria-pressed="false">Lying Flat (Supine)</button>
+                  <button type="button" data-posture="supine" aria-pressed="true">Supine (Lying)</button>
+                  <button type="button" data-posture="standing" aria-pressed="false">Standing</button>
                 </div>
               </div>
             </div>
 
             <div class="intro-cta-row">
-              <button type="button" class="btn-primary" id="btnStartCamera">Start Live Camera</button>
-              <button type="button" class="btn-secondary" id="btnStartDemo">Launch 3D Demo</button>
+              <button type="button" class="btn-primary" id="btnStartCamera">Start Patient Camera</button>
               <button type="button" class="btn-secondary" id="btnScanMedia">Scan Photo / Video</button>
+              <button type="button" class="btn-secondary" id="btnStartDemo">3D Practice Demo</button>
               <input type="file" id="mediaFileInput" accept="image/*,video/*" hidden>
             </div>
-            <p class="intro-privacy">100% on-device MediaPipe &amp; WebGL processing. Video never leaves your browser.</p>
+            <p class="intro-privacy">100% on-device MediaPipe &amp; WebGL. Patient photos and video never leave this device.</p>
           </div>
         </div>
       </div>
     </main>
 
-    <aside class="control-rail" aria-label="Anatomy and ECG Controls">
+    <aside class="control-rail" aria-label="Bedside ECG Placement Controls">
       <header class="rail-header">
         <div>
           <h1>CardioX-Ray</h1>
-          <p class="rail-subtitle">Thoracic Scanner &amp; ECG Lead Guide</p>
+          <p class="rail-subtitle">Bedside ECG Electrode Placement Guide</p>
         </div>
-        <span class="badge-mode" id="leadCountBadge">8 Leads</span>
+        <span class="badge-mode" id="leadCountBadge">12-Lead (Std)</span>
       </header>
 
       <div class="panel status-panel" role="status" aria-live="polite">
-        <div id="status" class="status-text">Choose Live Camera or Interactive 3D Demo to begin.</div>
+        <div id="status" class="status-text">Start Patient Camera, scan a chest photo, or open 3D Practice Demo.</div>
       </div>
 
-      <!-- 1. ECG Lead Placement Panel -->
+      <!-- 1. Primary Bedside ECG Placement Sequence -->
       <section class="panel" aria-labelledby="h-ecg">
         <div class="panel-head-row">
-          <h2 id="h-ecg">ECG Lead Markers</h2>
+          <h2 id="h-ecg">ECG Placement Sequence</h2>
           <div class="inline-toggles">
-            <div class="mini-seg" id="leadPresetSeg" role="group" aria-label="ECG electrode count">
-              <button type="button" data-leads="8" aria-pressed="true">8-Lead</button>
-              <button type="button" data-leads="10" aria-pressed="false">10-Lead (12-Ch)</button>
+            <div class="mini-seg" id="sexSeg" role="group" aria-label="Patient sex">
+              <button type="button" data-sex="male" aria-pressed="true">Male</button>
+              <button type="button" data-sex="female" aria-pressed="false">Female</button>
             </div>
             <div class="mini-seg" id="colorStdSeg" role="group" aria-label="ECG color coding standard">
               <button type="button" data-std="aha" aria-pressed="true">AHA</button>
@@ -126,83 +166,70 @@
           </div>
         </div>
 
-        <div class="lead-grid" id="leadGrid" role="group" aria-label="Select ECG electrode to highlight"></div>
+        <div class="mini-seg protocol-seg" id="ecgModeSeg" role="group" aria-label="ECG protocol">
+          <button type="button" data-ecgmode="12-std" aria-pressed="true">12-Lead Std</button>
+          <button type="button" data-ecgmode="10-torso" aria-pressed="false">10-Torso (ML)</button>
+          <button type="button" data-ecgmode="8-torso" aria-pressed="false">8-Torso</button>
+        </div>
+
+        <p class="limb-protocol-note distal" id="railLimbNote">
+          Distal limbs: RA (right arm/wrist), LA (left arm/wrist), RL (right leg/ankle), LL (left leg/ankle).
+        </p>
+
+        <div class="lead-grid" id="leadGrid" role="group" aria-label="Select ECG electrode in bedside placement order"></div>
 
         <div class="lead-guide-card" id="leadGuideCard">
           <div class="lead-guide-top">
             <span class="lead-guide-badge" id="guideBadge">ALL</span>
-            <strong id="guideTitle">All 8 Torso Electrodes Visible</strong>
+            <strong id="guideTitle">Bedside Sequence: V1 → V2 → V4 → V3 → V6 → V5</strong>
           </div>
           <p class="lead-guide-desc" id="guideDesc">
-            Click any electrode pill above—or click a marker on the chest—to isolate its exact rib &amp; intercostal placement landmark.
+            Select any electrode above—or click a marker on the chest—for exact Angle of Louis rib-counting &amp; palpation guidance.
           </p>
+          <p class="lead-guide-female" id="guideFemaleNote" hidden></p>
+          <p class="lead-guide-caution" id="guideCaution" hidden></p>
           <div class="lead-guide-nav">
-            <button type="button" class="chip-btn" id="btnPrevLead">Prev Lead</button>
-            <button type="button" class="chip-btn" id="btnAllLeads">Show All</button>
-            <button type="button" class="chip-btn" id="btnNextLead">Next Lead</button>
+            <button type="button" class="chip-btn" id="btnPrevLead">Prev</button>
+            <button type="button" class="chip-btn" id="btnAllLeads">All</button>
+            <button type="button" class="chip-btn" id="btnSpeakLeadRail" title="Read placement instruction aloud">Speak</button>
+            <button type="button" class="chip-btn" id="btnNextLead">Next</button>
           </div>
         </div>
 
         <div class="check-row compact-checks">
-          <label class="ck"><input type="checkbox" id="L_ecg"><i class="dot dot-ecg" aria-hidden="true"></i>3D Markers</label>
+          <label class="ck"><input type="checkbox" id="L_ecg"><i class="dot dot-ecg" aria-hidden="true"></i>3D Targets</label>
           <label class="ck"><input type="checkbox" id="L_ecgLabels"><i class="dot dot-label" aria-hidden="true"></i>Lead Codes</label>
-          <label class="ck"><input type="checkbox" id="L_ecgStrip"><i class="dot dot-cardiac" aria-hidden="true"></i>ECG Trace</label>
+          <label class="ck"><input type="checkbox" id="L_verifyOnly"><i class="dot dot-ok" aria-hidden="true"></i>Verify Pads Only</label>
         </div>
 
         <button type="button" class="btn-capture-rail" id="btnCaptureRail" disabled>
-          Capture Measurable ECG Guide (cm)
+          Capture &amp; Anchor ECG Blueprint (cm)
         </button>
       </section>
 
-      <!-- 2. Anatomy Layers & Look -->
-      <section class="panel" aria-labelledby="h-layers">
-        <div class="panel-head-row">
-          <h2 id="h-layers">Anatomy Layers</h2>
-          <div class="mini-seg" id="styleSeg" role="group" aria-label="Rendering mode">
-            <button type="button" data-style="xray" aria-pressed="true">X-Ray</button>
-            <button type="button" data-style="solid" aria-pressed="false">Solid</button>
-          </div>
-        </div>
-
-        <div class="preset-row" role="group" aria-label="Layer presets">
-          <button type="button" class="chip-btn" data-preset="cardio">Cardio + ECG</button>
-          <button type="button" class="chip-btn" data-preset="heart">Heart Focus</button>
-          <button type="button" class="chip-btn" data-preset="lungs">Lungs</button>
-          <button type="button" class="chip-btn" data-preset="all">Everything</button>
-        </div>
-
-        <div class="checks-grid">
-          <label class="ck"><input type="checkbox" id="L_heart"><i class="dot dot-heart" aria-hidden="true"></i>Beating Heart</label>
-          <label class="ck"><input type="checkbox" id="L_lungs"><i class="dot dot-lungs" aria-hidden="true"></i>Breathing Lungs</label>
-          <label class="ck"><input type="checkbox" id="L_ribcage"><i class="dot dot-bone" aria-hidden="true"></i>Rib Cage</label>
-          <label class="ck"><input type="checkbox" id="L_spine"><i class="dot dot-spine" aria-hidden="true"></i>Thoracic Spine</label>
-          <label class="ck"><input type="checkbox" id="L_outline"><i class="dot dot-outline" aria-hidden="true"></i>Torso Outline</label>
-          <label class="ck"><input type="checkbox" id="L_labels"><i class="dot dot-label" aria-hidden="true"></i>Anatomy Labels</label>
-        </div>
-      </section>
-
-      <!-- 3. Physiology & Orientation -->
-      <section class="panel" aria-labelledby="h-phys">
-        <h2 id="h-phys">Vitals &amp; Scan Setup</h2>
-
-        <div class="control-row">
-          <span class="row-label">Posture</span>
-          <div class="mini-seg" id="postureSeg" role="group" aria-label="Patient posture">
-            <button type="button" data-posture="standing" aria-pressed="true">Standing</button>
-            <button type="button" data-posture="supine" aria-pressed="false">Supine (Lying)</button>
-          </div>
-        </div>
+      <!-- 2. Bedside Camera & Anti-Shake Setup -->
+      <section class="panel" aria-labelledby="h-scan">
+        <h2 id="h-scan">Bedside Scan Setup</h2>
 
         <div class="control-row">
           <span class="row-label">Camera</span>
           <div class="mini-seg" id="cameraSeg" role="group" aria-label="Camera facing mode">
-            <button type="button" data-cam="user" aria-pressed="true">Front Mirror</button>
-            <button type="button" data-cam="environment" aria-pressed="false">Rear Scan</button>
+            <button type="button" data-cam="environment" aria-pressed="true">Rear Patient</button>
+            <button type="button" data-cam="user" aria-pressed="false">Front Mirror</button>
+          </div>
+        </div>
+
+        <div class="control-row">
+          <span class="row-label">Posture</span>
+          <div class="mini-seg" id="postureSeg" role="group" aria-label="Patient posture">
+            <button type="button" data-posture="supine" aria-pressed="true">Supine (Lying)</button>
+            <button type="button" data-posture="standing" aria-pressed="false">Standing</button>
           </div>
         </div>
 
         <div class="stabilizer-box">
-          <label class="ck"><input type="checkbox" id="L_stabilize"><i class="dot dot-ok" aria-hidden="true"></i>Stabilize Video &amp; Overlay (Anti-Shake)</label>
+          <label class="ck"><input type="checkbox" id="L_stabilize"><i class="dot dot-ok" aria-hidden="true"></i>Anti-Shake Stabilizer</label>
+          <label class="ck"><input type="checkbox" id="L_autoCapture"><i class="dot dot-ecg" aria-hidden="true"></i>Auto-Capture when Square &amp; Steady (1.5s)</label>
           <div class="slider-row">
             <div class="slider-head">
               <label for="smooth">Stabilizer Lock</label>
@@ -211,43 +238,74 @@
             <input id="smooth" type="range" min="0.4" max="1.6" step="0.05" value="1">
           </div>
         </div>
-
-        <div class="slider-row">
-          <div class="slider-head">
-            <label for="bpm">Heart Rate</label>
-            <output id="bpmv" for="bpm">72 BPM</output>
-          </div>
-          <input id="bpm" type="range" min="45" max="150" step="1" value="72">
-        </div>
-
-        <div class="slider-row">
-          <div class="slider-head">
-            <label for="rpm">Breathing Rate</label>
-            <output id="rpmv" for="rpm">14 RPM</output>
-          </div>
-          <input id="rpm" type="range" min="6" max="26" step="1" value="14">
-        </div>
-
-        <div class="slider-row">
-          <div class="slider-head">
-            <label for="bright">X-Ray Brightness</label>
-            <output id="brightv" for="bright">105%</output>
-          </div>
-          <input id="bright" type="range" min="0.4" max="2.2" step="0.05" value="1.05">
-        </div>
       </section>
 
-      <!-- 4. Collapsible Mixed Reality & Cut Planes -->
-      <section class="accordion-group" aria-label="Advanced Display and Calibration">
+      <!-- 3. Collapsible Secondary Reference & Calibration Accordions -->
+      <section class="accordion-group" aria-label="Anatomy Reference and Advanced Calibration">
+        <details class="panel">
+          <summary>Anatomy Reference &amp; Demo Vitals</summary>
+          <div class="details-body">
+            <div class="panel-head-row">
+              <span class="row-label">Render Look</span>
+              <div class="mini-seg" id="styleSeg" role="group" aria-label="Rendering mode">
+                <button type="button" data-style="xray" aria-pressed="true">X-Ray</button>
+                <button type="button" data-style="solid" aria-pressed="false">Solid</button>
+              </div>
+            </div>
+
+            <div class="preset-row" role="group" aria-label="Layer presets">
+              <button type="button" class="chip-btn" data-preset="bedside">Bedside</button>
+              <button type="button" class="chip-btn" data-preset="cardio">Cardio</button>
+              <button type="button" class="chip-btn" data-preset="lungs">Lungs</button>
+              <button type="button" class="chip-btn" data-preset="all">All</button>
+            </div>
+
+            <div class="checks-grid">
+              <label class="ck"><input type="checkbox" id="L_ribcage"><i class="dot dot-bone" aria-hidden="true"></i>Rib Cage &amp; Sternum</label>
+              <label class="ck"><input type="checkbox" id="L_heart"><i class="dot dot-heart" aria-hidden="true"></i>Beating Heart</label>
+              <label class="ck"><input type="checkbox" id="L_lungs"><i class="dot dot-lungs" aria-hidden="true"></i>Lungs</label>
+              <label class="ck"><input type="checkbox" id="L_spine"><i class="dot dot-spine" aria-hidden="true"></i>Thoracic Spine</label>
+              <label class="ck"><input type="checkbox" id="L_outline"><i class="dot dot-outline" aria-hidden="true"></i>Torso Outline</label>
+              <label class="ck"><input type="checkbox" id="L_labels"><i class="dot dot-label" aria-hidden="true"></i>Anatomy Labels</label>
+            </div>
+
+            <label class="ck demo-ecg-toggle"><input type="checkbox" id="L_ecgStrip"><i class="dot dot-cardiac" aria-hidden="true"></i>Show Simulated Demo ECG Strip</label>
+
+            <div class="slider-row">
+              <div class="slider-head">
+                <label for="bright">X-Ray Brightness</label>
+                <output id="brightv" for="bright">105%</output>
+              </div>
+              <input id="bright" type="range" min="0.4" max="2.2" step="0.05" value="1.05">
+            </div>
+
+            <div class="slider-row">
+              <div class="slider-head">
+                <label for="bpm">Demo Heart Rate</label>
+                <output id="bpmv" for="bpm">72 BPM</output>
+              </div>
+              <input id="bpm" type="range" min="45" max="150" step="1" value="72">
+            </div>
+
+            <div class="slider-row">
+              <div class="slider-head">
+                <label for="rpm">Demo Breathing Rate</label>
+                <output id="rpmv" for="rpm">14 RPM</output>
+              </div>
+              <input id="rpm" type="range" min="6" max="26" step="1" value="14">
+            </div>
+          </div>
+        </details>
+
         <details class="panel">
           <summary>Mixed Reality &amp; Reveal Cuts</summary>
           <div class="details-body">
             <div class="slider-row">
               <div class="slider-head">
-                <label for="real">Real body showing through</label>
-                <output id="realv" for="real">18%</output>
+                <label for="real">Real chest showing through</label>
+                <output id="realv" for="real">45%</output>
               </div>
-              <input id="real" type="range" min="0" max="1" step="0.01" value="0.18">
+              <input id="real" type="range" min="0" max="1" step="0.01" value="0.45">
             </div>
 
             <div class="slider-row">
@@ -280,9 +338,8 @@
           </div>
         </details>
 
-        <!-- 5. Collapsible Ribcage Calibration -->
         <details class="panel">
-          <summary>Fit to Chest Calibration</summary>
+          <summary>Fine-Tune 3D Chest Fit</summary>
           <div class="details-body">
             <div class="slider-row">
               <div class="slider-head">
@@ -342,12 +399,11 @@
             </div>
             <div class="fit-actions">
               <button type="button" class="link-btn" id="btnFitReset">Reset calibration</button>
-              <p class="small-note">Tip: Switch to Solid + 50% Real Body to line the sternum &amp; clavicles up with the chest.</p>
+              <p class="small-note">Tip: After capturing, you can drag the SN &amp; Xiphoid pins directly on the photo for faster anchoring.</p>
             </div>
           </div>
         </details>
 
-        <!-- 6. Tracking Telemetry -->
         <details class="panel">
           <summary>Pose Tracking Telemetry</summary>
           <div class="details-body">
@@ -359,22 +415,22 @@
 
       <footer class="rail-footer">
         <p class="disclaimer">
-          <strong>Educational Visualization Only:</strong> Uses an adult reference 3D thoracic dataset scaled to tracked body proportions. It is not a medical scan or diagnostic device; always verify real ECG placement by manual rib/intercostal palpation.
+          <strong>Placement Aid Only:</strong> Proportional anatomical estimates scaled from camera tracking and sternum anchoring. Always confirm the 4th &amp; 5th intercostal spaces by manual rib palpation (Angle of Louis = 2nd rib) before clinical ECG recording.
         </p>
         <p class="attribution">
-          3D Anatomy: <a href="https://www.z-anatomy.com/" target="_blank" rel="noopener">Z-Anatomy</a> / BodyParts3D (© DBCLS, Japan), licensed <a href="./THIRD-PARTY-NOTICES.txt" target="_blank">CC BY-SA 4.0</a>. Models simplified for real-time WebGL.
+          3D Anatomy: <a href="https://www.z-anatomy.com/" target="_blank" rel="noopener">Z-Anatomy</a> / BodyParts3D (© DBCLS, Japan), licensed <a href="./THIRD-PARTY-NOTICES.txt" target="_blank">CC BY-SA 4.0</a>.
         </p>
       </footer>
     </aside>
   </div>
 
-  <!-- Measurable ECG Electrode Placement Blueprint Modal -->
+  <!-- Measurable Bedside ECG Electrode Placement Blueprint Modal -->
   <dialog id="captureModal" class="capture-modal" closedby="any" aria-labelledby="captureModalTitle">
     <div class="capture-shell">
       <header class="capture-header">
         <div class="capture-title-wrap">
-          <p class="capture-eyebrow">CLINICAL PLACEMENT GUIDE · REAL-WORLD MEASUREMENTS</p>
-          <h2 id="captureModalTitle">Measurable ECG Placement Blueprint</h2>
+          <p class="capture-eyebrow">BEDSIDE PLACEMENT BLUEPRINT · 2-POINT STERNUM ANCHOR &amp; CM GUIDE</p>
+          <h2 id="captureModalTitle">Patient ECG Placement Guide</h2>
         </div>
         <div class="capture-header-right">
           <span class="badge-mode" id="captureScaleBadge">0 px/cm</span>
@@ -385,33 +441,69 @@
       <div class="capture-grid">
         <div class="capture-canvas-col">
           <div class="capture-toolbar">
-            <div class="mini-seg" role="group" aria-label="Blueprint measurement tool">
-              <button type="button" id="btnToolMeasure" aria-pressed="true">Measure Ruler (cm/mm)</button>
-              <button type="button" id="btnToolCalib" aria-pressed="false">Calibrate w/ Card / Ruler</button>
+            <div class="mini-seg" role="group" aria-label="Blueprint interaction tool">
+              <button type="button" id="btnToolAnchor" aria-pressed="true">1. Anchor Sternum</button>
+              <button type="button" id="btnToolMeasure" aria-pressed="false">2. Ruler (cm)</button>
+              <button type="button" id="btnToolCalib" aria-pressed="false">3. Card Scale</button>
             </div>
-            <button type="button" class="chip-btn" id="btnClearRuler">Clear Ruler</button>
+            <div class="toolbar-sub-actions">
+              <button type="button" class="chip-btn" id="btnResetAnchors" disabled>Reset Pins</button>
+              <button type="button" class="chip-btn" id="btnClearRuler">Clear Ruler</button>
+            </div>
           </div>
           <p class="capture-tool-hint" id="captureToolHint">
-            Drag anywhere on the chest image to measure real distance in cm &amp; mm.
+            Drag the cyan SN (top of breastbone) &amp; Xiphoid pins onto the patient's visible sternum to lock accuracy.
           </p>
 
           <div class="capture-canvas-wrap">
-            <canvas id="captureCanvas" aria-label="Annotated chest blueprint with ECG markers, anatomical reference lines, and interactive cm ruler"></canvas>
+            <canvas id="captureCanvas" aria-label="Annotated chest blueprint with draggable SN and Xiphoid pins, Angle of Louis marker, ECG targets, and interactive cm ruler"></canvas>
           </div>
 
           <div class="capture-layer-bar">
-            <label class="ck"><input type="checkbox" id="capShowXray" checked><i class="dot dot-bone" aria-hidden="true"></i>X-Ray Anatomy</label>
-            <label class="ck"><input type="checkbox" id="capShowGuides" checked><i class="dot dot-outline" aria-hidden="true"></i>Reference Lines &amp; cm</label>
-            <label class="ck"><input type="checkbox" id="capShowScaleBar" checked><i class="dot dot-label" aria-hidden="true"></i>10 cm Scale Bar</label>
-            <label class="ck"><input type="checkbox" id="capFlipH"><i class="dot dot-spine" aria-hidden="true"></i>Flip Horizontal</label>
+            <label class="ck"><input type="checkbox" id="capShowXray" checked><i class="dot dot-bone" aria-hidden="true"></i>Ribs / Sternum</label>
+            <label class="ck"><input type="checkbox" id="capShowGuides" checked><i class="dot dot-outline" aria-hidden="true"></i>SN, AoL &amp; Lines</label>
+            <label class="ck"><input type="checkbox" id="capShowScaleBar" checked><i class="dot dot-label" aria-hidden="true"></i>Scale Bar</label>
+            <label class="ck"><input type="checkbox" id="capFlipH"><i class="dot dot-spine" aria-hidden="true"></i>Flip H</label>
+            <label class="ck"><input type="checkbox" id="capLightPrint" checked><i class="dot dot-ok" aria-hidden="true"></i>Ink-Saver Light Print</label>
           </div>
         </div>
 
         <div class="capture-info-col">
-          <section class="capture-card" aria-label="Real-World Scale Calibration">
-            <h3>Real-World Scale Calibration</h3>
+          <!-- Step-by-Step Bedside Placement Checklist Card -->
+          <section class="capture-card step-card" id="capStepCard" aria-label="Step-by-Step Electrode Placement">
+            <div class="step-card-head">
+              <h3>Bedside Placement Checklist</h3>
+              <span class="step-progress" id="capStepProgress">0 / 6 Placed</span>
+            </div>
+            <div class="lead-guide-top">
+              <span class="lead-guide-badge" id="capStepBadge">#1 V1</span>
+              <strong id="capStepTitle">Right Sternal</strong>
+            </div>
+            <p class="step-metrics" id="capStepMetrics"></p>
+            <p class="step-palpation" id="capStepPalpation"></p>
+            <p class="lead-guide-female" id="capStepFemaleNote" hidden></p>
+            <p class="lead-guide-caution" id="capStepCaution" hidden></p>
+            <div class="step-card-actions">
+              <button type="button" class="chip-btn" id="btnStepPrev">Prev</button>
+              <button type="button" class="btn-step-next" id="btnStepPlaceNext">✓ Placed → Next</button>
+              <button type="button" class="chip-btn" id="btnStepSpeak" title="Speak this placement step aloud">Speak</button>
+              <button type="button" class="chip-btn" id="btnStepAll">Overview</button>
+            </div>
+            <p class="limb-protocol-note distal" id="capLimbBanner"></p>
+          </section>
+
+          <!-- Patient & Real-World Scale Calibration -->
+          <section class="capture-card" aria-label="Patient Profile and Real-World Scale">
+            <h3>Patient &amp; Real-World Scale</h3>
             <div class="capture-cal-row">
-              <label for="capCalMode">Calibrate by</label>
+              <label for="capSexSelect">Patient Sex / Habitus</label>
+              <select id="capSexSelect">
+                <option value="male">Adult Male</option>
+                <option value="female">Adult Female (inframammary V4–V6)</option>
+              </select>
+            </div>
+            <div class="capture-cal-row">
+              <label for="capCalMode">Calibrate cm by</label>
               <select id="capCalMode">
                 <option value="height">Patient Height (cm)</option>
                 <option value="shoulder">Measured Shoulder Width (cm)</option>
@@ -457,14 +549,14 @@
             <p class="capture-summary" id="captureSummary"></p>
           </section>
 
+          <!-- Electrode Measurement Table -->
           <section class="capture-card capture-table-card" aria-label="Electrode Measurement Table">
-            <h3>Electrode Placement Measurements</h3>
-            <p class="small-note">Measure straight down from the <strong>Suprasternal Notch (SN)</strong> at the top center of the breastbone, then follow lateral &amp; tape-step distances.</p>
+            <h3>Placement Coordinates (Clinical Order)</h3>
             <div class="capture-table-wrap">
               <table class="capture-table">
                 <thead>
                   <tr>
-                    <th scope="col">Lead</th>
+                    <th scope="col">Step / Lead</th>
                     <th scope="col">↓ SN</th>
                     <th scope="col">Midline</th>
                     <th scope="col">Tape Step</th>
@@ -477,8 +569,9 @@
           </section>
 
           <div class="capture-actions">
-            <button type="button" class="btn-primary" id="btnDownloadGuidePng">Download Detailed PNG</button>
+            <button type="button" class="btn-primary" id="btnDownloadGuidePng">Download Blueprint PNG</button>
             <button type="button" class="btn-secondary" id="btnPrintGuide">Print / Save PDF</button>
+            <button type="button" class="btn-secondary btn-verify-live" id="btnVerifyOverlay" hidden>Verify Placed Pads Live</button>
             <button type="button" class="btn-secondary" id="btnCaptureCloseFoot">Back to Scanner</button>
           </div>
           <p class="disclaimer">
@@ -489,7 +582,7 @@
     </div>
   </dialog>
 
-  <img id="printSheetImg" class="print-only-sheet" alt="CardioX-Ray Measurable ECG Electrode Placement Blueprint">
+  <img id="printSheetImg" class="print-only-sheet" alt="CardioX-Ray Measurable ECG Electrode Placement Sheet">
 
   <script type="module" src="./app.js"></script>
 </body>
