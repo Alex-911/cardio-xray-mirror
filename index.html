@@ -12,18 +12,23 @@
   <div class="app-shell">
     <main class="stage-column" aria-label="Live X-Ray Stage">
       <div class="stage" id="stage" data-mirrored="true">
-        <video id="video" width="1280" height="720" playsinline muted autoplay aria-hidden="true"></video>
-        <img id="photoStage" alt="" hidden aria-hidden="true">
-        <canvas id="gl" aria-label="3D anatomical thoracic overlay"></canvas>
-        <canvas id="hud" aria-hidden="true"></canvas>
+        <div class="stage-viewport" id="stageViewport">
+          <video id="video" width="1280" height="720" playsinline muted autoplay aria-hidden="true"></video>
+          <img id="photoStage" alt="" hidden aria-hidden="true">
+          <canvas id="gl" aria-label="3D anatomical thoracic overlay"></canvas>
+          <canvas id="hud" aria-hidden="true"></canvas>
+        </div>
 
         <!-- Floating top bar over stage when running -->
         <div class="stage-topbar" id="stageTopbar" hidden>
           <div class="stage-pill-group">
             <span class="status-dot" id="statusDot" aria-hidden="true"></span>
             <span id="stageModeBadge">Demo</span>
+            <span class="stability-chip" id="stabilityChip" hidden>Stabilizing…</span>
           </div>
           <div class="stage-actions">
+            <button type="button" class="stage-btn stage-btn-capture" id="btnCaptureGuide" disabled title="Capture a detailed measurable ECG electrode placement blueprint">Capture ECG Guide</button>
+            <button type="button" class="stage-btn" id="btnFreeze" hidden title="Freeze or resume the live video feed">Freeze</button>
             <button type="button" class="stage-btn" id="btnSwitchCam" title="Switch between front mirror and rear patient camera">
               <span id="camLabel">Front (Mirror)</span>
             </button>
@@ -143,6 +148,10 @@
           <label class="ck"><input type="checkbox" id="L_ecgLabels"><i class="dot dot-label" aria-hidden="true"></i>Lead Codes</label>
           <label class="ck"><input type="checkbox" id="L_ecgStrip"><i class="dot dot-cardiac" aria-hidden="true"></i>ECG Trace</label>
         </div>
+
+        <button type="button" class="btn-capture-rail" id="btnCaptureRail" disabled>
+          Capture Measurable ECG Guide (cm)
+        </button>
       </section>
 
       <!-- 2. Anatomy Layers & Look -->
@@ -189,6 +198,17 @@
           <div class="mini-seg" id="cameraSeg" role="group" aria-label="Camera facing mode">
             <button type="button" data-cam="user" aria-pressed="true">Front Mirror</button>
             <button type="button" data-cam="environment" aria-pressed="false">Rear Scan</button>
+          </div>
+        </div>
+
+        <div class="stabilizer-box">
+          <label class="ck"><input type="checkbox" id="L_stabilize"><i class="dot dot-ok" aria-hidden="true"></i>Stabilize Video &amp; Overlay (Anti-Shake)</label>
+          <div class="slider-row">
+            <div class="slider-head">
+              <label for="smooth">Stabilizer Lock</label>
+              <output id="smoothv" for="smooth">100%</output>
+            </div>
+            <input id="smooth" type="range" min="0.4" max="1.6" step="0.05" value="1">
           </div>
         </div>
 
@@ -347,6 +367,129 @@
       </footer>
     </aside>
   </div>
+
+  <!-- Measurable ECG Electrode Placement Blueprint Modal -->
+  <dialog id="captureModal" class="capture-modal" closedby="any" aria-labelledby="captureModalTitle">
+    <div class="capture-shell">
+      <header class="capture-header">
+        <div class="capture-title-wrap">
+          <p class="capture-eyebrow">CLINICAL PLACEMENT GUIDE · REAL-WORLD MEASUREMENTS</p>
+          <h2 id="captureModalTitle">Measurable ECG Placement Blueprint</h2>
+        </div>
+        <div class="capture-header-right">
+          <span class="badge-mode" id="captureScaleBadge">0 px/cm</span>
+          <button type="button" class="stage-btn capture-close-btn" id="btnCaptureClose" aria-label="Close ECG placement blueprint">Close ✕</button>
+        </div>
+      </header>
+
+      <div class="capture-grid">
+        <div class="capture-canvas-col">
+          <div class="capture-toolbar">
+            <div class="mini-seg" role="group" aria-label="Blueprint measurement tool">
+              <button type="button" id="btnToolMeasure" aria-pressed="true">Measure Ruler (cm/mm)</button>
+              <button type="button" id="btnToolCalib" aria-pressed="false">Calibrate w/ Card / Ruler</button>
+            </div>
+            <button type="button" class="chip-btn" id="btnClearRuler">Clear Ruler</button>
+          </div>
+          <p class="capture-tool-hint" id="captureToolHint">
+            Drag anywhere on the chest image to measure real distance in cm &amp; mm.
+          </p>
+
+          <div class="capture-canvas-wrap">
+            <canvas id="captureCanvas" aria-label="Annotated chest blueprint with ECG markers, anatomical reference lines, and interactive cm ruler"></canvas>
+          </div>
+
+          <div class="capture-layer-bar">
+            <label class="ck"><input type="checkbox" id="capShowXray" checked><i class="dot dot-bone" aria-hidden="true"></i>X-Ray Anatomy</label>
+            <label class="ck"><input type="checkbox" id="capShowGuides" checked><i class="dot dot-outline" aria-hidden="true"></i>Reference Lines &amp; cm</label>
+            <label class="ck"><input type="checkbox" id="capShowScaleBar" checked><i class="dot dot-label" aria-hidden="true"></i>10 cm Scale Bar</label>
+            <label class="ck"><input type="checkbox" id="capFlipH"><i class="dot dot-spine" aria-hidden="true"></i>Flip Horizontal</label>
+          </div>
+        </div>
+
+        <div class="capture-info-col">
+          <section class="capture-card" aria-label="Real-World Scale Calibration">
+            <h3>Real-World Scale Calibration</h3>
+            <div class="capture-cal-row">
+              <label for="capCalMode">Calibrate by</label>
+              <select id="capCalMode">
+                <option value="height">Patient Height (cm)</option>
+                <option value="shoulder">Measured Shoulder Width (cm)</option>
+                <option value="object">2-Point Reference Object (Card / Ruler)</option>
+              </select>
+            </div>
+
+            <div class="capture-cal-row" id="capHeightRow">
+              <label for="capHeightInput">Patient Height (cm)</label>
+              <div class="num-input-wrap">
+                <input id="capHeightInput" type="number" min="90" max="240" step="1" value="172">
+                <span>cm</span>
+              </div>
+            </div>
+
+            <div class="capture-cal-row" id="capShoulderRow" hidden>
+              <label for="capShoulderInput">Shoulder-to-Shoulder (cm)</label>
+              <div class="num-input-wrap">
+                <input id="capShoulderInput" type="number" min="20" max="65" step="0.5" value="36.5">
+                <span>cm</span>
+              </div>
+            </div>
+
+            <div class="capture-cal-stack" id="capRefObjRow" hidden>
+              <div class="capture-cal-row">
+                <label for="capRefPreset">Reference Object</label>
+                <select id="capRefPreset">
+                  <option value="8.56">Credit / ID Card (8.56 cm)</option>
+                  <option value="10">10 cm Ruler</option>
+                  <option value="15">15 cm Ruler</option>
+                  <option value="5.4">Card Short Edge (5.40 cm)</option>
+                </select>
+              </div>
+              <div class="capture-cal-row">
+                <label for="capRefCmInput">Custom Length (cm)</label>
+                <div class="num-input-wrap">
+                  <input id="capRefCmInput" type="number" min="1" max="100" step="0.1" value="8.56">
+                  <span>cm</span>
+                </div>
+              </div>
+            </div>
+
+            <p class="capture-summary" id="captureSummary"></p>
+          </section>
+
+          <section class="capture-card capture-table-card" aria-label="Electrode Measurement Table">
+            <h3>Electrode Placement Measurements</h3>
+            <p class="small-note">Measure straight down from the <strong>Suprasternal Notch (SN)</strong> at the top center of the breastbone, then follow lateral &amp; tape-step distances.</p>
+            <div class="capture-table-wrap">
+              <table class="capture-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Lead</th>
+                    <th scope="col">↓ SN</th>
+                    <th scope="col">Midline</th>
+                    <th scope="col">Tape Step</th>
+                    <th scope="col">Palpation Landmark</th>
+                  </tr>
+                </thead>
+                <tbody id="captureTableBody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <div class="capture-actions">
+            <button type="button" class="btn-primary" id="btnDownloadGuidePng">Download Detailed PNG</button>
+            <button type="button" class="btn-secondary" id="btnPrintGuide">Print / Save PDF</button>
+            <button type="button" class="btn-secondary" id="btnCaptureCloseFoot">Back to Scanner</button>
+          </div>
+          <p class="disclaimer">
+            <strong>Placement Safety:</strong> Measurements are calibrated estimates. Always confirm the 4th and 5th intercostal spaces by manual rib palpation before clinical ECG recording.
+          </p>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <img id="printSheetImg" class="print-only-sheet" alt="CardioX-Ray Measurable ECG Electrode Placement Blueprint">
 
   <script type="module" src="./app.js"></script>
 </body>
