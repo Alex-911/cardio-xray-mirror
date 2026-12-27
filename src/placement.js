@@ -2,12 +2,62 @@
 // live capture-readiness checks, 2-point sternum anchoring math,
 // and real-world cm placement calculations.
 
-export const SUPRASTERNAL_NOTCH_LOCAL = [0, 12.4, 7.6];
-export const STERNAL_ANGLE_LOCAL = [0, 7.8, 9.2]; // Angle of Louis (manubriosternal joint / 2nd rib)
-export const XIPHOID_LOCAL = [0, -4.8, 11.0];
-export const MCL_TOP_LOCAL = [8.36, 11.6, 5.2];
-export const MCL_BOT_LOCAL = [8.36, -12.0, 11.6];
+export const SUPRASTERNAL_NOTCH_LOCAL = [0, 12.2, 5.68];
+export const STERNAL_ANGLE_LOCAL = [0, 7.7, 8.77]; // Angle of Louis (manubriosternal joint / 2nd rib)
+export const XIPHOID_LOCAL = [0, -4.8, 11.64];
+export const MCL_TOP_LOCAL = [8.36, 11.6, 5.4];
+export const MCL_BOT_LOCAL = [8.36, -12.0, 11.8];
+export const AAL_TOP_LOCAL = [12.98, 4.2, 9.0];
+export const AAL_BOT_LOCAL = [12.98, -12.0, 9.0];
+export const MAL_TOP_LOCAL = [16.57, 4.2, 0.0];
+export const MAL_BOT_LOCAL = [16.57, -12.0, 0.0];
 export const REF_SHOULDER_MODEL_CM = 34.76; // META.anchors[11][0] - META.anchors[12][0]
+
+export const ANGLE_SPECS = {
+  front: {
+    key: "front",
+    shortLabel: "Front (0°)",
+    title: "1. FRONT VIEW (0°)",
+    focusText: "Best for V1–V4, RA, LA",
+    instruction: "Square camera straight-on (0°) over/in front of the sternum.",
+    primaryLeads: ["V1", "V2", "V3", "V4", "RA", "LA", "RL", "LL"],
+    demoYaw: 0.04,
+    demoPitch: -0.02,
+  },
+  oblique: {
+    key: "oblique",
+    shortLabel: "Front-Side (45°)",
+    title: "2. FRONT-SIDE OBLIQUE (45°)",
+    focusText: "Best for V3, V4, V5",
+    instruction: "Turn patient ~45° right (or move camera ~45° left) so left front-side chest faces camera.",
+    primaryLeads: ["V2", "V3", "V4", "V5", "LA"],
+    demoYaw: -0.76,
+    demoPitch: -0.02,
+  },
+  side: {
+    key: "side",
+    shortLabel: "Left Side (90°)",
+    title: "3. LEFT SIDE / LATERAL (90°)",
+    focusText: "Best for V5, V6 & Axillary Lines",
+    instruction: "Turn patient ~80–90° (or move camera to left side) so left armpit & lateral ribs face camera.",
+    primaryLeads: ["V4", "V5", "V6"],
+    demoYaw: -1.42,
+    demoPitch: -0.02,
+  },
+};
+
+export const LEAD_BEST_VIEW = {
+  V1: "Front",
+  V2: "Front",
+  V3: "Front / 45°",
+  V4: "Front / 45°",
+  V5: "45° / Side",
+  V6: "Left Side",
+  RA: "Front",
+  LA: "Front / 45°",
+  RL: "Front",
+  LL: "Front",
+};
 
 // Clinical bedside placement sequence:
 // Place V1 & V2 (4th ICS sternal borders) -> V4 (5th ICS L-MCL) -> V3 (midway V2-V4)
@@ -160,7 +210,8 @@ export function getClinicalLeadGuidance(lead, opts = {}) {
 }
 
 /**
- * Evaluate live viewfinder readiness for capturing a low-distortion ECG placement photo.
+ * Evaluate live viewfinder readiness for capturing a low-distortion ECG placement photo
+ * across Front (0°), Front-Side Oblique (45°), or Left Side Lateral (90°) target angles.
  */
 export function evaluateCaptureReadiness({
   found = false,
@@ -169,6 +220,7 @@ export function evaluateCaptureReadiness({
   stability = 0,
   stabilizeEnabled = true,
   distanceCm = 80,
+  targetAngle = "front",
 }) {
   const distOk = found && distanceCm >= 30 && distanceCm <= 230;
   const framing = {
@@ -176,20 +228,34 @@ export function evaluateCaptureReadiness({
     label: !found ? "No Torso" : distanceCm < 30 ? "Too Close" : distanceCm > 230 ? "Move Closer" : "Torso OK",
   };
 
-  const maxOblique = 16;
-  const absYaw = Math.abs(yawDeg || 0);
+  const maxPitch = 18;
+  const yDeg = yawDeg || 0;
+  const absYaw = Math.abs(yDeg);
   const absPitch = Math.abs(pitchDeg || 0);
-  const angleOk = found && absYaw <= maxOblique && absPitch <= maxOblique;
-  const angle = {
-    ok: angleOk,
-    label: !found
-      ? "Angle —"
-      : absYaw > maxOblique
-        ? "Square Side"
-        : absPitch > maxOblique
-          ? "Level Tilt"
-          : "Square OK",
-  };
+
+  let angleOk = false;
+  let angleLabel = "Angle —";
+  let angleHint = "Square the camera directly over/in front of the sternum to prevent perspective error.";
+
+  if (found) {
+    if (targetAngle === "oblique") {
+      // Patient turned ~45° to their right (left front chest toward camera: yaw in [-68°, -20°])
+      angleOk = yDeg <= -20 && yDeg >= -68 && absPitch <= maxPitch;
+      angleLabel = angleOk ? "45° OK" : yDeg > -20 ? "Turn More L" : yDeg < -68 ? "Turn Back" : "Level Tilt";
+      angleHint = "Turn patient ~45° right so the left front-side chest (V3–V5) faces camera.";
+    } else if (targetAngle === "side") {
+      // Left side profile facing camera: yaw <= -55°
+      angleOk = yDeg <= -55 && absPitch <= maxPitch;
+      angleLabel = angleOk ? "Side 90° OK" : yDeg > -55 ? "Turn to Side" : "Level Tilt";
+      angleHint = "Turn patient to their left side (80–90°) so the left armpit & lateral ribs face camera.";
+    } else {
+      const maxOblique = 16;
+      angleOk = absYaw <= maxOblique && absPitch <= maxOblique;
+      angleLabel = absYaw > maxOblique ? "Square Side" : absPitch > maxOblique ? "Level Tilt" : "Square OK";
+    }
+  }
+
+  const angle = { ok: angleOk, label: angleLabel };
 
   const steadyOk = found && (!stabilizeEnabled || stability > 0.72);
   const steady = {
@@ -206,11 +272,13 @@ export function evaluateCaptureReadiness({
   } else if (!framing.ok) {
     hint = distanceCm < 30 ? "Step back slightly so both shoulders fit comfortably." : "Move closer to the patient's chest.";
   } else if (!angle.ok) {
-    hint = "Square the camera directly over/in front of the sternum to prevent perspective error.";
+    hint = angleHint;
   } else if (!steady.ok) {
     hint = "Hold steady for 1 second to lock anti-shake…";
   } else {
-    hint = "Aligned & steady — tap Capture Guide to lock patient blueprint.";
+    hint = targetAngle === "front"
+      ? "Aligned & steady — tap Capture Guide to lock patient blueprint."
+      : `Aligned for ${ANGLE_SPECS[targetAngle]?.shortLabel || targetAngle} — tap Snap Angle!`;
   }
 
   return {
@@ -274,6 +342,9 @@ export function applySternumAnchorTransform(pt, xform) {
  * - Measured shoulder width
  * - 2-point reference object (ID card / ruler)
  * - 2-point post-capture sternum anchor scale adjustment
+ * - Selectable Reference Origin: Suprasternal Notch (sn), Angle of Louis (louis),
+ *   or Custom Reference Point tapped on the patient photo (e.g. Left Nipple / Landmark)
+ * - Multi-angle primary lead annotations (front, oblique, side)
  * Outputs rows ordered in real clinical placement order (V1, V2, V4, V3, V6, V5, ...).
  */
 export function computePlacementMetrics({
@@ -290,9 +361,16 @@ export function computePlacementMetrics({
   scaleY = 1,
   scaleZ = 1,
   anchorScale = 1,
+  refOrigin = "sn",
+  customRef = null,
+  angleKey = "front",
+  anchorXform = null,
+  patientLeftOnViewerRight = true,
+  frontIsLeftOnSide = true,
+  flipH = false,
+  width = 1000,
 }) {
   const safeAnchorScale = Math.max(0.45, Math.min(2.2, anchorScale || 1));
-  // Effective pixels per unscaled model cm after user sternum anchor stretch/shrink
   const effectiveRawPxPerModelCm = Math.max(0.5, rawPxPerModelCm * safeAnchorScale);
   const modelShCm = REF_SHOULDER_MODEL_CM * scaleX;
 
@@ -328,6 +406,7 @@ export function computePlacementMetrics({
   const sn3 = toReal3D(SUPRASTERNAL_NOTCH_LOCAL);
   const aol3 = toReal3D(STERNAL_ANGLE_LOCAL);
   const xiph3 = toReal3D(XIPHOID_LOCAL);
+  const malTop3 = toReal3D(MAL_TOP_LOCAL);
   const sternalAngleDownCm = sn3[1] - aol3[1];
   const sternumLenCm = sn3[1] - xiph3[1];
 
@@ -347,9 +426,26 @@ export function computePlacementMetrics({
     return chord * arcBoost;
   };
 
+  const useCustomRef = refOrigin === "custom" && Boolean(customRef);
+  const originName = useCustomRef
+    ? customRef.label
+    : refOrigin === "louis"
+      ? "Angle of Louis (2nd Rib)"
+      : "Suprasternal Notch (SN)";
+  const originShort = useCustomRef
+    ? customRef.label
+    : refOrigin === "louis"
+      ? "AoL 2nd Rib"
+      : "SN";
+
+  const spec = ANGLE_SPECS[angleKey] || ANGLE_SPECS.front;
+  const toDispX = pt => (flipH ? width - pt.x : pt.x);
+
   const rows = orderedLeads.map((l, stepIdx) => {
     const r3 = realById[l.id];
     const downSnCm = sn3[1] - r3[1];
+    const downAolCm = aol3[1] - r3[1];
+    const downArmpitCm = malTop3[1] - r3[1];
 
     // Lateral chest-surface distance from Midsternal Line (curves around V4 -> V5 -> V6)
     let latCm = Math.abs(r3[0]);
@@ -392,15 +488,51 @@ export function computePlacementMetrics({
       stepText = `${stepCm.toFixed(1)} cm ${side} of midline`;
     }
 
+    const downActiveCm = refOrigin === "louis" ? downAolCm : downSnCm;
+    let vertText = `${Math.abs(downActiveCm).toFixed(1)} cm${refOrigin === "louis" ? (downActiveCm >= 0 ? " ↓" : " ↑") : ""}`;
+    let horizText = `${latCm.toFixed(1)} cm ${side}`;
+    let displayStepText = stepText;
+    let customDxCm = 0, customDyCm = 0, customDistCm = 0;
+
+    if (useCustomRef && l.pt) {
+      const leadPt = anchorXform && anchorXform.valid ? applySternumAnchorTransform(l.pt, anchorXform) : l.pt;
+      const refDxDisp = toDispX(leadPt) - toDispX(customRef);
+      const refDyDisp = leadPt.y - customRef.y; // + = down
+      const anatDxPx = patientLeftOnViewerRight ? refDxDisp : -refDxDisp;
+      customDxCm = anatDxPx / Math.max(0.5, pxPerCm);
+      customDyCm = refDyDisp / Math.max(0.5, pxPerCm);
+      customDistCm = Math.hypot(customDxCm, customDyCm);
+
+      vertText = `${Math.abs(customDyCm).toFixed(1)} cm ${customDyCm >= 0 ? "↓" : "↑"}`;
+      if (angleKey === "side") {
+        const antPx = frontIsLeftOnSide ? -refDxDisp : refDxDisp;
+        const antCm = antPx / Math.max(0.5, pxPerCm);
+        horizText = `${Math.abs(antCm).toFixed(1)} cm ${antCm >= 0 ? "Ant" : "Post"}`;
+      } else {
+        horizText = `${Math.abs(customDxCm).toFixed(1)} cm ${customDxCm >= 0 ? "L" : "R"}`;
+      }
+      displayStepText = `${customDistCm.toFixed(1)} cm direct`;
+    }
+
     return {
       ...l,
       stepNumber: stepIdx + 1,
       real3D: r3,
       downSnCm,
+      downAolCm,
+      downArmpitCm,
       latCm,
       side,
       stepCm,
       stepText,
+      vertText,
+      horizText,
+      displayStepText,
+      customDxCm,
+      customDyCm,
+      customDistCm,
+      isPrimaryForAngle: spec.primaryLeads.includes(l.id),
+      bestView: LEAD_BEST_VIEW[l.id] || "Front",
     };
   });
 
@@ -408,6 +540,9 @@ export function computePlacementMetrics({
     unitRatio,
     pxPerCm,
     basisLabel,
+    originName,
+    originShort,
+    useCustomRef,
     sternalAngleDownCm,
     sternumLenCm,
     rows,

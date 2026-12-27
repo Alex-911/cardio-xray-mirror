@@ -215,3 +215,141 @@ test("Physiological cardiac and breath cycles stay within expected normalized bo
   assert.ok(bZero >= 0 && bZero <= 0.05);
   assert.ok(bInhale > 0.5 && bInhale <= 1.0);
 });
+
+test("3D thoracic electrode geometry snaps V3 midway between V2-V4 and keeps V4-V6 horizontally level", () => {
+  const byId = Object.fromEntries(META.ecgLeads.map(l => [l.id, l]));
+  const v2 = byId.V2.pos, v3 = byId.V3.pos, v4 = byId.V4.pos, v5 = byId.V5.pos, v6 = byId.V6.pos;
+
+  // V3 midpoint between V2 and V4 in X and Y
+  const midX = (v2[0] + v4[0]) * 0.5;
+  const midY = (v2[1] + v4[1]) * 0.5;
+  assert.ok(Math.abs(v3[0] - midX) < 0.6, `V3.x=${v3[0]} should match V2-V4 midX=${midX}`);
+  assert.ok(Math.abs(v3[1] - midY) < 0.6, `V3.y=${v3[1]} should match V2-V4 midY=${midY}`);
+
+  // V4, V5, V6 horizontal alignment along 5th intercostal space
+  assert.ok(Math.abs(v5[1] - v4[1]) < 0.35, `V5.y=${v5[1]} should be level with V4.y=${v4[1]}`);
+  assert.ok(Math.abs(v6[1] - v4[1]) < 0.35, `V6.y=${v6[1]} should be level with V4.y=${v4[1]}`);
+
+  // Palpable landmark vectors present
+  assert.ok(META.landmarks && META.landmarks.suprasternalNotch && META.landmarks.angleOfLouis);
+  assert.ok(META.landmarks.leftMclTop && META.landmarks.leftAalTop && META.landmarks.leftMalTop);
+});
+
+test("multi-angle readiness gate validates 45° oblique and 90° left-side target angles", () => {
+  const obliqueOk = evaluateCaptureReadiness({
+    found: true,
+    yawDeg: -45,
+    pitchDeg: 2,
+    stability: 0.9,
+    stabilizeEnabled: true,
+    distanceCm: 80,
+    targetAngle: "oblique",
+  });
+  assert.equal(obliqueOk.ready, true);
+  assert.equal(obliqueOk.checks.angle.ok, true);
+
+  const sideOk = evaluateCaptureReadiness({
+    found: true,
+    yawDeg: -72,
+    pitchDeg: 0,
+    stability: 0.9,
+    stabilizeEnabled: true,
+    distanceCm: 80,
+    targetAngle: "side",
+  });
+  assert.equal(sideOk.ready, true);
+
+  const sideTooFront = evaluateCaptureReadiness({
+    found: true,
+    yawDeg: -10,
+    pitchDeg: 0,
+    stability: 0.95,
+    stabilizeEnabled: true,
+    distanceCm: 80,
+    targetAngle: "side",
+  });
+  assert.equal(sideTooFront.ready, false);
+  assert.equal(sideTooFront.checks.angle.ok, false);
+});
+
+test("computePlacementMetrics supports Angle of Louis and custom photo Reference Point (e.g. Left Nipple)", () => {
+  const pxPerCm = 20;
+  const leadItems = META.ecgLeads.map(l => ({
+    ...l,
+    code: l.id,
+    altCode: l.iec,
+    color: l.ahaColor,
+    localPos: l.pos,
+    pt: { x: 400 + l.pos[0] * pxPerCm, y: 300 - l.pos[1] * pxPerCm },
+  }));
+
+  const mAol = computePlacementMetrics({
+    leads: leadItems,
+    ecgMode: "12-std",
+    sex: "male",
+    calMode: "object",
+    refObjCm: 10,
+    calibSegmentPx: 200,
+    rawPxPerModelCm: pxPerCm,
+    refOrigin: "louis",
+  });
+  assert.equal(mAol.originShort, "AoL 2nd Rib");
+  const v1Aol = mAol.rows.find(r => r.id === "V1");
+  assert.ok(Math.abs((v1Aol.downSnCm - v1Aol.downAolCm) - mAol.sternalAngleDownCm) < 0.05);
+
+  // Place custom reference point 2 cm above and 1 cm medial of V4's projected pixel
+  const v4Item = leadItems.find(l => l.id === "V4");
+  const nipplePt = { x: v4Item.pt.x - 1 * pxPerCm, y: v4Item.pt.y - 2 * pxPerCm, label: "Left Nipple" };
+  const mCustom = computePlacementMetrics({
+    leads: leadItems,
+    ecgMode: "12-std",
+    sex: "male",
+    calMode: "object",
+    refObjCm: 10,
+    calibSegmentPx: 200,
+    rawPxPerModelCm: pxPerCm,
+    refOrigin: "custom",
+    customRef: nipplePt,
+    patientLeftOnViewerRight: true,
+  });
+  assert.equal(mCustom.useCustomRef, true);
+  assert.equal(mCustom.originShort, "Left Nipple");
+  const v4Custom = mCustom.rows.find(r => r.id === "V4");
+  assert.ok(Math.abs(v4Custom.customDyCm - 2.0) < 0.05, "V4 should be 2.0 cm below Left Nipple");
+  assert.ok(Math.abs(v4Custom.customDxCm - 1.0) < 0.05, "V4 should be 1.0 cm left of Left Nipple");
+  assert.ok(Math.abs(v4Custom.customDistCm - Math.hypot(1, 2)) < 0.05);
+  assert.match(v4Custom.vertText, /2\.0 cm ↓/);
+  assert.match(v4Custom.horizText, /1\.0 cm L/);
+});
+
+test("TorsoStabilizer POI Zoom-Lock counters chest drift within zoom-safe bounds and supports custom POI", () => {
+  const stab = new TorsoStabilizer();
+  const makePose = (dx, dy) => {
+    const arr = Array.from({ length: 33 }, () => ({ x: 0.5 + dx, y: 0.5 + dy, z: 0, visibility: 0.99 }));
+    arr[0] = { x: 0.5 + dx, y: 0.25 + dy, z: 0, visibility: 0.99 };
+    arr[11] = { x: 0.65 + dx, y: 0.4 + dy, z: 0, visibility: 0.99 };
+    arr[12] = { x: 0.35 + dx, y: 0.4 + dy, z: 0, visibility: 0.99 };
+    arr[23] = { x: 0.6 + dx, y: 0.78 + dy, z: 0, visibility: 0.99 };
+    arr[24] = { x: 0.4 + dx, y: 0.78 + dy, z: 0, visibility: 0.99 };
+    return arr;
+  };
+
+  const zoom = 1.3;
+  const maxSafe = (zoom - 1) / (2 * zoom);
+  // Settle baseline at center
+  for (let i = 0; i < 15; i++) {
+    stab.process(makePose(0, 0), i * 33, { enabled: true, poiLock: true, zoom });
+  }
+  // Pin custom POI on chest
+  const pinned = stab.setCustomPoiFromStage(0.54, 0.48, makePose(0, 0));
+  assert.equal(pinned, true);
+  assert.ok(stab.customPoiRel !== null);
+
+  // Introduce sudden chest drift (+0.04 right, +0.03 down)
+  stab.process(makePose(0.04, 0.03), 16 * 33, { enabled: true, poiLock: true, zoom });
+  assert.ok(stab.shakeOffset.x < 0, "Counter-movement X must oppose rightward drift");
+  assert.ok(stab.shakeOffset.y < 0, "Counter-movement Y must oppose downward drift");
+  assert.ok(Math.abs(stab.shakeOffset.x) <= maxSafe, "Counter-movement X must stay inside zoom-safe bounds");
+  assert.ok(Math.abs(stab.shakeOffset.y) <= maxSafe, "Counter-movement Y must stay inside zoom-safe bounds");
+});
+

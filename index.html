@@ -43,6 +43,19 @@
           <span class="ready-pill" id="chkReadySteady">Steady —</span>
         </div>
 
+        <!-- Guided Multi-Angle Live Capture Banner (for 45° Oblique & 90° Side views) -->
+        <div class="angle-prompt-banner" id="anglePromptBanner" hidden aria-live="polite">
+          <div class="angle-prompt-copy">
+            <strong id="anglePromptTitle">Capture Front-Side (45°)</strong>
+            <span id="anglePromptDesc">Rotate patient 45° right (show front-left ribcage) for V3–V5.</span>
+          </div>
+          <div class="angle-prompt-actions">
+            <span class="angle-yaw-pill" id="angleLiveYaw">Yaw: 0°</span>
+            <button type="button" class="stage-btn stage-btn-capture" id="btnSnapPendingAngle">Capture This Angle</button>
+            <button type="button" class="stage-btn" id="btnCancelPendingAngle">Cancel</button>
+          </div>
+        </div>
+
         <!-- One-Handed Bedside Bottom Action Dock -->
         <div class="stage-bottom-dock" id="stageBottomDock" hidden>
           <button type="button" class="dock-btn" id="btnFreeze" hidden title="Freeze or resume the live video feed">Freeze</button>
@@ -229,7 +242,16 @@
 
         <div class="stabilizer-box">
           <label class="ck"><input type="checkbox" id="L_stabilize"><i class="dot dot-ok" aria-hidden="true"></i>Anti-Shake Stabilizer</label>
+          <label class="ck"><input type="checkbox" id="L_poiLock"><i class="dot dot-outline" aria-hidden="true"></i>POI Zoom-Lock Tracker</label>
+          <label class="ck"><input type="checkbox" id="L_gyro"><i class="dot dot-cardiac" aria-hidden="true"></i>Phone Gyro Sensor Fusion (IMU)</label>
           <label class="ck"><input type="checkbox" id="L_autoCapture"><i class="dot dot-ecg" aria-hidden="true"></i>Auto-Capture when Square &amp; Steady (1.5s)</label>
+          <div class="slider-row">
+            <div class="slider-head">
+              <label for="zoomLock">POI Zoom Headroom</label>
+              <output id="zoomLockv" for="zoomLock">1.22×</output>
+            </div>
+            <input id="zoomLock" type="range" min="1.06" max="1.70" step="0.02" value="1.22">
+          </div>
           <div class="slider-row">
             <div class="slider-head">
               <label for="smooth">Stabilizer Lock</label>
@@ -237,6 +259,11 @@
             </div>
             <input id="smooth" type="range" min="0.4" max="1.6" step="0.05" value="1">
           </div>
+          <div class="poi-btn-row">
+            <button type="button" class="chip-btn" id="btnPickPoi" aria-pressed="false">Tap Chest to Lock POI</button>
+            <button type="button" class="chip-btn" id="btnResetPoi" hidden>Auto Center</button>
+          </div>
+          <p class="sensor-status-line" id="sensorStatusLine" aria-live="polite">OIS: Standby · Gyro: Ready · POI: Auto Chest</p>
         </div>
       </section>
 
@@ -429,7 +456,7 @@
     <div class="capture-shell">
       <header class="capture-header">
         <div class="capture-title-wrap">
-          <p class="capture-eyebrow">BEDSIDE PLACEMENT BLUEPRINT · 2-POINT STERNUM ANCHOR &amp; CM GUIDE</p>
+          <p class="capture-eyebrow">MULTI-ANGLE BEDSIDE BLUEPRINT · STERNUM ANCHOR, REF POINT &amp; CM GUIDE</p>
           <h2 id="captureModalTitle">Patient ECG Placement Guide</h2>
         </div>
         <div class="capture-header-right">
@@ -438,13 +465,30 @@
         </div>
       </header>
 
+      <!-- Multi-Angle Capture Studio Bar -->
+      <div class="angle-studio-bar" role="region" aria-label="Multi-angle ECG capture views">
+        <div class="angle-tabs-row" role="group" aria-label="Select camera angle view">
+          <button type="button" class="angle-tab" id="btnAngleFront" aria-pressed="true">+ Front (0°)</button>
+          <button type="button" class="angle-tab" id="btnAngleOblique" aria-pressed="false">+ Front-Side (45°)</button>
+          <button type="button" class="angle-tab" id="btnAngleSide" aria-pressed="false">+ Left Side (90°)</button>
+        </div>
+        <div class="angle-bar-actions">
+          <button type="button" class="chip-btn chip-btn-accent" id="btnCaptureAngleAction">Capture Angle</button>
+          <button type="button" class="chip-btn" id="btnUploadAnglePhoto">Upload Angle Photo</button>
+          <input type="file" id="anglePhotoInput" accept="image/*" hidden>
+          <button type="button" class="chip-btn" id="btnAutoAll3" hidden>Auto-Capture All 3 Views</button>
+        </div>
+        <p class="angle-focus-hint" id="angleFocusHint">Front (0°) — Primary for V1, V2, V3, V4</p>
+      </div>
+
       <div class="capture-grid">
         <div class="capture-canvas-col">
           <div class="capture-toolbar">
             <div class="mini-seg" role="group" aria-label="Blueprint interaction tool">
               <button type="button" id="btnToolAnchor" aria-pressed="true">1. Anchor Sternum</button>
-              <button type="button" id="btnToolMeasure" aria-pressed="false">2. Ruler (cm)</button>
-              <button type="button" id="btnToolCalib" aria-pressed="false">3. Card Scale</button>
+              <button type="button" id="btnToolRefPt" aria-pressed="false">2. Ref Point (Nipple)</button>
+              <button type="button" id="btnToolMeasure" aria-pressed="false">3. Ruler (cm)</button>
+              <button type="button" id="btnToolCalib" aria-pressed="false">4. Card Scale</button>
             </div>
             <div class="toolbar-sub-actions">
               <button type="button" class="chip-btn" id="btnResetAnchors" disabled>Reset Pins</button>
@@ -456,7 +500,7 @@
           </p>
 
           <div class="capture-canvas-wrap">
-            <canvas id="captureCanvas" aria-label="Annotated chest blueprint with draggable SN and Xiphoid pins, Angle of Louis marker, ECG targets, and interactive cm ruler"></canvas>
+            <canvas id="captureCanvas" aria-label="Annotated chest blueprint with draggable SN and Xiphoid pins, Angle of Louis marker, custom reference point, ECG targets, and interactive cm ruler"></canvas>
           </div>
 
           <div class="capture-layer-bar">
@@ -493,8 +537,29 @@
           </section>
 
           <!-- Patient & Real-World Scale Calibration -->
-          <section class="capture-card" aria-label="Patient Profile and Real-World Scale">
-            <h3>Patient &amp; Real-World Scale</h3>
+          <section class="capture-card" aria-label="Patient Profile, Reference Origin, and Real-World Scale">
+            <h3>Patient, Reference Point &amp; Real-World Scale</h3>
+            <div class="capture-cal-row">
+              <label for="capRefOrigin">Measure leads from</label>
+              <select id="capRefOrigin">
+                <option value="sn">Suprasternal Notch (SN — Top of Sternum)</option>
+                <option value="louis">Angle of Louis (2nd Rib Ridge)</option>
+                <option value="custom">Custom Point on Photo (e.g. Left Nipple)</option>
+              </select>
+            </div>
+            <div class="capture-cal-row" id="capCustomRefRow" hidden>
+              <label for="capCustomRefLabel">Reference Landmark</label>
+              <div class="custom-ref-inline">
+                <select id="capCustomRefLabel">
+                  <option value="Left Nipple">Left Nipple</option>
+                  <option value="Right Nipple">Right Nipple</option>
+                  <option value="Armpit Fold">Armpit Fold</option>
+                  <option value="Collarbone Center">Collarbone Center</option>
+                  <option value="Custom Landmark">Custom Landmark</option>
+                </select>
+                <button type="button" class="chip-btn" id="btnClearCustomRef">Clear</button>
+              </div>
+            </div>
             <div class="capture-cal-row">
               <label for="capSexSelect">Patient Sex / Habitus</label>
               <select id="capSexSelect">
@@ -555,7 +620,7 @@
             <div class="capture-table-wrap">
               <table class="capture-table">
                 <thead>
-                  <tr>
+                  <tr id="captureTableHeadRow">
                     <th scope="col">Step / Lead</th>
                     <th scope="col">↓ SN</th>
                     <th scope="col">Midline</th>
@@ -570,6 +635,7 @@
 
           <div class="capture-actions">
             <button type="button" class="btn-primary" id="btnDownloadGuidePng">Download Blueprint PNG</button>
+            <button type="button" class="btn-secondary" id="btnDownloadSinglePng" hidden>This Angle Only</button>
             <button type="button" class="btn-secondary" id="btnPrintGuide">Print / Save PDF</button>
             <button type="button" class="btn-secondary btn-verify-live" id="btnVerifyOverlay" hidden>Verify Placed Pads Live</button>
             <button type="button" class="btn-secondary" id="btnCaptureCloseFoot">Back to Scanner</button>

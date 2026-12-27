@@ -1,8 +1,9 @@
 import { THORAX_VERT, THORAX_FRAG } from "./src/shaders.js";
 import { evaluateCardiacCycle, evaluateBreathCycle, EcgStripRenderer } from "./src/physiology.js";
-import { TorsoStabilizer } from "./src/stabilizer.js";
+import { TorsoStabilizer, DeviceSensorStabilizer, requestHardwareCameraOIS } from "./src/stabilizer.js";
 import { GuideCaptureController } from "./src/guide_capture.js";
 import {
+  ANGLE_SPECS,
   getProtocolSpec,
   getOrderedLeadsForProtocol,
   getClinicalLeadGuidance,
@@ -43,6 +44,9 @@ const DEFAULTS = {
   ecgStrip: false,      // Off by default so simulated ECG never confuses real bedside prep
   verifyOnly: false,    // Hide 3D organ fill so stuck pads are clearly visible through target rings
   stabilize: true,      // 1-Euro landmark stabilizer + handheld anti-shake
+  poiLock: true,        // Zoom-in & counter-move video around Point-of-Interest (chest / custom tap)
+  gyro: true,           // Phone IMU gyroscope sensor fusion counter-motion
+  zoomLock: 1.22,       // POI stabilization zoom headroom (1.06 .. 1.70)
   autoCapture: false,   // Auto-capture once torso, angle, and steadiness all lock for 1.5s
   smooth: 1.0,          // Stabilizer strength (0.4 .. 1.6)
   ecgMode: "12-std",    // "12-std" (6 chest + distal limbs) | "10-torso" (Mason-Likar) | "8-torso"
@@ -102,9 +106,13 @@ let poseTracker = null;
 let handTracker = null;
 let handLoading = false;
 
-// Stabilization, Freeze Frame, Auto-Capture & Measurable Guide Capture
+// Stabilization, Hardware OIS, Phone IMU Gyro, Freeze Frame & Multi-Angle Blueprint Studio
 const stabilizer = new TorsoStabilizer();
 stabilizer.initFilters(S.smooth || 1.0);
+const sensorStabilizer = new DeviceSensorStabilizer();
+let oisInfo = { supported: false, applied: false, label: "Standby" };
+let pickingPoi = false;
+let pendingAngleKey = null; // "front" | "oblique" | "side" | null
 let guideCapture = null;
 let isFrozen = false;
 let frozenPose = null;
@@ -183,19 +191,60 @@ function updateStageMirrorAttr() {
   stage.dataset.mirrored = isMirrored() ? "true" : "false";
 }
 
+function getEffectiveStabilizerZoom() {
+  if (!S.stabilize) return 1.0;
+  return S.poiLock ? Math.max(1.06, Math.min(1.70, S.zoomLock || 1.22)) : 1.08;
+}
+
 function applyStageAntiShake(active) {
   if (!stageViewport) return;
   if (active && mode === "live" && S.stabilize && !isFrozen && torso.found) {
+    const zoom = getEffectiveStabilizerZoom();
     const sx = (isMirrored() ? -1 : 1) * stabilizer.shakeOffset.x * W;
     const sy = stabilizer.shakeOffset.y * H;
     stageViewport.classList.add("anti-shake");
+    stageViewport.style.setProperty("--stab-zoom", zoom.toFixed(3));
     stageViewport.style.setProperty("--shake-x", `${sx.toFixed(2)}px`);
     stageViewport.style.setProperty("--shake-y", `${sy.toFixed(2)}px`);
   } else {
     stageViewport.classList.remove("anti-shake");
+    stageViewport.style.setProperty("--stab-zoom", "1");
     stageViewport.style.setProperty("--shake-x", "0px");
     stageViewport.style.setProperty("--shake-y", "0px");
   }
+}
+
+function updateSensorStatusLine() {
+  const el = $("sensorStatusLine");
+  if (!el) return;
+  const oisStr = mode === "live" && activeStream ? oisInfo.label : "Standby";
+  const gyroStr = !S.gyro
+    ? "Off"
+    : sensorStabilizer.status === "denied"
+      ? "Permission Denied"
+      : sensorStabilizer.status === "unsupported"
+        ? "Desktop (No IMU)"
+        : sensorStabilizer.hasData
+          ? "Active (IMU Live)"
+          : sensorStabilizer.enabled
+            ? "Armed (Move Phone)"
+            : "Tap Toggle to Arm";
+  const poiStr = pickingPoi
+    ? "Tap Chest Now…"
+    : stabilizer.customPoiRel
+      ? `Custom Lock (${getEffectiveStabilizerZoom().toFixed(2)}×)`
+      : S.poiLock
+        ? `Auto Chest (${getEffectiveStabilizerZoom().toFixed(2)}×)`
+        : "Baseline";
+  el.textContent = `OIS: ${oisStr} · Gyro: ${gyroStr} · POI: ${poiStr}`;
+
+  const pickBtn = $("btnPickPoi");
+  const resetBtn = $("btnResetPoi");
+  if (pickBtn) {
+    pickBtn.setAttribute("aria-pressed", String(pickingPoi));
+    pickBtn.textContent = pickingPoi ? "Tap on Chest Now…" : "Tap Chest to Lock POI";
+  }
+  if (resetBtn) resetBtn.hidden = !stabilizer.customPoiRel;
 }
 
 function updateCaptureAndStabilityUI(nowMs = performance.now()) {
@@ -230,6 +279,29 @@ function updateCaptureAndStabilityUI(nowMs = performance.now()) {
     btnVerify.textContent = S.verifyOnly ? "Verify: ON" : "Verify Pads";
   }
 
+  // Update guided Multi-Angle banner if capturing a 2nd/3rd angle live
+  const banner = $("anglePromptBanner");
+  if (banner) {
+    banner.hidden = !pendingAngleKey || mode !== "live";
+    if (!banner.hidden && pendingAngleKey) {
+      const spec = ANGLE_SPECS[pendingAngleKey] || ANGLE_SPECS.front;
+      $("anglePromptTitle").textContent = `Capture ${spec.title}`;
+      $("anglePromptDesc").textContent = spec.instruction;
+      const yawEl = $("angleLiveYaw");
+      const yDeg = Math.round(torso.yawDeg || 0);
+      const aligned = pendingAngleKey === "front"
+        ? Math.abs(yDeg) <= 22
+        : pendingAngleKey === "oblique"
+          ? (yDeg <= -22 && yDeg >= -68)
+          : (yDeg <= -55);
+      yawEl.textContent = `Yaw: ${yDeg}°${aligned ? " · Aligned ✓" : ""}`;
+      yawEl.className = "angle-yaw-pill" + (aligned ? " aligned" : "");
+      $("btnSnapPendingAngle").disabled = !canCapture;
+    }
+  }
+
+  updateSensorStatusLine();
+
   // Live capture-readiness bar & 1.5s auto-capture countdown
   const rBar = $("readinessBar");
   const cdBadge = $("captureCountdown");
@@ -240,6 +312,7 @@ function updateCaptureAndStabilityUI(nowMs = performance.now()) {
     const showReadiness = mode === "live" && !isFrozen;
     rBar.hidden = !showReadiness;
     if (showReadiness) {
+      const targetAngle = pendingAngleKey || "front";
       const readiness = evaluateCaptureReadiness({
         found: torso.found,
         yawDeg: torso.yawDeg,
@@ -247,6 +320,7 @@ function updateCaptureAndStabilityUI(nowMs = performance.now()) {
         stability: stabilizer.stability,
         stabilizeEnabled: S.stabilize,
         distanceCm: torso.pos ? -torso.pos.z : 80,
+        targetAngle,
       });
 
       const setPill = (id, chk) => {
@@ -274,7 +348,7 @@ function updateCaptureAndStabilityUI(nowMs = performance.now()) {
           autoCaptureFired = true;
           autoCaptureReadySince = 0;
           if (cdBadge) cdBadge.hidden = true;
-          openCaptureGuide();
+          openCaptureGuide(pendingAngleKey || null);
         }
       } else {
         autoCaptureReadySince = 0;
@@ -307,7 +381,9 @@ function updateCaptureAndStabilityUI(nowMs = performance.now()) {
     stabilityChip.textContent = "Scanning…";
     stabilityChip.className = "stability-chip";
   } else if (!S.stabilize || stabilizer.isLocked) {
-    stabilityChip.textContent = S.stabilize ? "Stabilized · Locked" : "Tracking";
+    stabilityChip.textContent = S.stabilize
+      ? (S.poiLock ? `POI Locked · ${getEffectiveStabilizerZoom().toFixed(2)}×` : "Stabilized · Locked")
+      : "Tracking";
     stabilityChip.className = "stability-chip locked";
   } else {
     stabilityChip.textContent = "Stabilizing…";
@@ -351,6 +427,7 @@ function getLeadCode(lead) {
 function formatSliderValue(key, val) {
   if (key === "bpm") return `${Math.round(val)} BPM`;
   if (key === "rpm") return `${Math.round(val)} RPM`;
+  if (key === "zoomLock") return `${val.toFixed(2)}×`;
   if (key === "froll") return `${val > 0 ? "+" : ""}${Math.round(val)}°`;
   if (key === "fx" || key === "fy" || key === "fz") return `${val > 0 ? "+" : ""}${val.toFixed(1)} cm`;
   return `${Math.round(val * 100)}%`;
@@ -365,9 +442,9 @@ function syncSliderCSS(el) {
 // ------------------------------ UI Sync & Bindings ------------------------------
 const LAYER_CHECKS = [
   "heart", "lungs", "ribcage", "spine", "outline", "labels",
-  "ecg", "ecgLabels", "ecgStrip", "verifyOnly", "stabilize", "autoCapture",
+  "ecg", "ecgLabels", "ecgStrip", "verifyOnly", "stabilize", "poiLock", "gyro", "autoCapture",
 ];
-const SLIDER_KEYS = ["smooth", "bpm", "rpm", "bright", "real", "feather", "cut", "fs", "fw", "fh", "fd", "fx", "fy", "fz", "froll"];
+const SLIDER_KEYS = ["zoomLock", "smooth", "bpm", "rpm", "bright", "real", "feather", "cut", "fs", "fw", "fh", "fd", "fx", "fy", "fz", "froll"];
 
 function speakText(text) {
   try {
@@ -517,6 +594,8 @@ function syncUI() {
 
   const smoothSlider = $("smooth");
   if (smoothSlider) smoothSlider.disabled = !S.stabilize;
+  const zoomSlider = $("zoomLock");
+  if (zoomSlider) zoomSlider.disabled = !S.stabilize || !S.poiLock;
   if (!S.stabilize) applyStageAntiShake(false);
 
   photoPoseDirty = true;
@@ -532,11 +611,18 @@ function bindEvents() {
   for (const k of LAYER_CHECKS) {
     const el = $("L_" + k);
     if (!el) continue;
-    el.addEventListener("change", () => {
+    el.addEventListener("change", async () => {
       S[k] = el.checked;
-      if (k === "stabilize") {
+      if (k === "stabilize" || k === "poiLock") {
         stabilizer.reset();
         if (!S.stabilize) applyStageAntiShake(false);
+      }
+      if (k === "gyro") {
+        if (S.gyro) {
+          await sensorStabilizer.enable();
+        } else {
+          sensorStabilizer.disable();
+        }
       }
       if (k === "autoCapture") {
         autoCaptureReadySince = 0;
@@ -604,6 +690,50 @@ function bindEvents() {
   $("btnFreeze").addEventListener("click", () => toggleFreeze());
   $("btnCaptureGuide").addEventListener("click", () => openCaptureGuide());
   $("btnCaptureRail").addEventListener("click", () => openCaptureGuide());
+
+  if ($("btnPickPoi")) {
+    $("btnPickPoi").addEventListener("click", () => {
+      if (mode !== "live") {
+        setStatus("Start Patient Camera or Video Scan to tap a custom Point of Interest on the chest.", "warn");
+        return;
+      }
+      S.stabilize = true;
+      S.poiLock = true;
+      pickingPoi = !pickingPoi;
+      saveSettings();
+      syncUI();
+      if (pickingPoi) {
+        setStatus("Tap directly on the patient's chest (e.g., sternum or heart area) to lock the stabilization tracker.", "ok");
+      }
+    });
+  }
+
+  if ($("btnResetPoi")) {
+    $("btnResetPoi").addEventListener("click", () => {
+      stabilizer.clearCustomPoi();
+      pickingPoi = false;
+      syncUI();
+      setStatus("POI tracker reset to automatic chest center.", "ok");
+    });
+  }
+
+  if ($("btnSnapPendingAngle")) {
+    $("btnSnapPendingAngle").addEventListener("click", () => {
+      const target = pendingAngleKey || "front";
+      pendingAngleKey = null;
+      openCaptureGuide(target);
+    });
+  }
+
+  if ($("btnCancelPendingAngle")) {
+    $("btnCancelPendingAngle").addEventListener("click", () => {
+      pendingAngleKey = null;
+      updateCaptureAndStabilityUI();
+      if (guideCapture && guideCapture.getCapturedAngleKeys().length > 0) {
+        guideCapture.openExisting();
+      }
+    });
+  }
 
   const btnAuto = $("btnAutoCapture");
   if (btnAuto) {
@@ -728,7 +858,7 @@ function bindEvents() {
     };
   };
 
-  // Pointer orbit (in Demo) + lens tracking + click-to-select ECG electrodes
+  // Pointer orbit (in Demo) + lens tracking + custom POI tap + click-to-select ECG electrodes
   stage.addEventListener("pointerdown", e => {
     if (e.target.closest("button") || e.target.closest("#intro")) return;
     orbit.dragging = true;
@@ -755,8 +885,22 @@ function bindEvents() {
 
   stage.addEventListener("pointerup", e => {
     if (orbit.dragging && !orbit.moved && mode !== "idle") {
-      // Check click on a 2D ECG badge
       const pt = stagePointerPos(e);
+
+      // If user clicked "Tap Chest to Lock POI", anchor POI tracker to this exact chest coordinate
+      if (pickingPoi && mode === "live" && lastPoseLms) {
+        const rawNormX = isMirrored() ? (1 - pt.x / Math.max(1, W)) : (pt.x / Math.max(1, W));
+        const rawNormY = pt.y / Math.max(1, H);
+        if (stabilizer.setCustomPoiFromStage(rawNormX, rawNormY, lastPoseLms)) {
+          pickingPoi = false;
+          syncUI();
+          setStatus("Custom Point of Interest locked — zooming & countering movement around this point.", "ok");
+        }
+        orbit.dragging = false;
+        return;
+      }
+
+      // Check click on a 2D ECG badge
       let hit = null, bestD = 26;
       for (const p of projectedLeads) {
         const d = Math.hypot(pt.x - p.x, pt.y - p.y);
@@ -1158,10 +1302,10 @@ function applyFrameUniforms(phys, breath, nowSec) {
   }
 }
 
-// ------------------------------ Pose Tracking Solver (Standing + Supine) ------------------------------
+// ------------------------------ Pose Tracking Solver (Front, 45° Oblique & 90° Side + Supine) ------------------------------
 function updateTorsoFromPose(lms, worldLms, opts = {}) {
   const shL = lms[11], shR = lms[12], hpL = lms[23], hpR = lms[24];
-  const shOk = shL && shR && (shL.visibility ?? 1) > 0.42 && (shR.visibility ?? 1) > 0.42;
+  const shOk = shL && shR && (shL.visibility ?? 1) > 0.36 && (shR.visibility ?? 1) > 0.36;
   if (!shOk) {
     torso.found = false;
     return false;
@@ -1174,33 +1318,36 @@ function updateTorsoFromPose(lms, worldLms, opts = {}) {
   const shVecX = pShL.x - pShR.x;
   const shVecY = pShL.y - pShR.y;
   const shWidth = Math.hypot(shVecX, shVecY);
-  if (shWidth < 0.04) {
+
+  // Check if hips are reliably inside the visible frame (essential for 90° side profile!)
+  const hpOk = hpL && hpR &&
+    (hpL.visibility ?? 0) > 0.45 && (hpR.visibility ?? 0) > 0.45 &&
+    hpL.y > 0.04 && hpL.y < 0.99 && hpR.y > 0.04 && hpR.y < 0.99;
+  torso.hipsVisible = hpOk;
+
+  let hpMid = null;
+  let measuredLen = 0;
+  if (hpOk) {
+    const pHpL = toAsp(hpL), pHpR = toAsp(hpR);
+    hpMid = { x: (pHpL.x + pHpR.x) * 0.5, y: (pHpL.y + pHpR.y) * 0.5 };
+    measuredLen = Math.hypot(shMid.x - hpMid.x, shMid.y - hpMid.y);
+  }
+
+  // Allow 90° side profile where shoulders overlap (shWidth small) as long as hips give clear torso length
+  if (shWidth < 0.04 && !(hpOk && measuredLen > 0.12)) {
     torso.found = false;
     return false;
   }
 
-  const uX = { x: shVecX / shWidth, y: shVecY / shWidth };
-  let uY = { x: -uX.y, y: uX.x }; // 90 deg CCW = anatomical superior (+Y)
-
-  // Check if hips are reliably inside the visible frame (ignore off-screen webcam guesses)
-  const hpOk = hpL && hpR &&
-    (hpL.visibility ?? 0) > 0.52 && (hpR.visibility ?? 0) > 0.52 &&
-    hpL.y > 0.04 && hpL.y < 0.98 && hpR.y > 0.04 && hpR.y < 0.98;
-  torso.hipsVisible = hpOk;
-
-  let hpMid;
+  let uY;
   let torsoLen = shWidth * 1.34;
-  if (hpOk) {
-    const pHpL = toAsp(hpL), pHpR = toAsp(hpR);
-    hpMid = { x: (pHpL.x + pHpR.x) * 0.5, y: (pHpL.y + pHpR.y) * 0.5 };
-    const tdx = shMid.x - hpMid.x, tdy = shMid.y - hpMid.y;
-    const measuredLen = Math.hypot(tdx, tdy);
-    if (measuredLen > shWidth * 0.55) {
-      torsoLen = measuredLen;
-      uY = { x: tdx / measuredLen, y: tdy / measuredLen };
-    }
+  if (hpOk && measuredLen > 0.08) {
+    torsoLen = measuredLen;
+    uY = { x: (shMid.x - hpMid.x) / measuredLen, y: (shMid.y - hpMid.y) / measuredLen };
   } else {
-    // Upper-body framing (e.g. sitting at laptop): verify superior direction using nose if visible
+    const safeSw = Math.max(0.01, shWidth);
+    const uX = { x: shVecX / safeSw, y: shVecY / safeSw };
+    uY = { x: -uX.y, y: uX.x };
     if (lms[0] && (lms[0].visibility ?? 0) > 0.4) {
       const pNose = toAsp(lms[0]);
       if ((pNose.x - shMid.x) * uY.x + (pNose.y - shMid.y) * uY.y < 0) {
@@ -1210,52 +1357,61 @@ function updateTorsoFromPose(lms, worldLms, opts = {}) {
     hpMid = { x: shMid.x - uY.x * torsoLen, y: shMid.y - uY.y * torsoLen };
   }
 
-  // Exact in-plane torso roll angle (supports both upright standing & horizontal supine patients!)
+  // Exact in-plane torso roll angle (supports upright standing, supine & 90° side profile!)
   const inPlaneRoll = Math.atan2(uY.y, uY.x) - Math.PI * 0.5;
 
-  // Extract 3D yaw & pitch from MediaPipe worldLandmarks in right-handed Three.js axes
+  // Extract full-range 3D yaw (±87° for Front, 45° Oblique & 90° Left Side views) & pitch
   let yaw = 0, pitch = 0;
   if (worldLms && worldLms[11] && worldLms[12]) {
     const wShX = worldLms[11].x - worldLms[12].x;
     const wShZ = worldLms[11].z - worldLms[12].z;
-    // In Three.js right-handed space, R_y(yaw) rotates +X toward +Z when yaw < 0; MediaPipe z < 0 is closer to camera
-    yaw = Math.atan2(wShZ, Math.max(0.05, Math.abs(wShX))) * Math.sign(wShX || 1);
-    yaw = Math.max(-0.92, Math.min(0.92, yaw));
+    // In Three.js right-handed space, R_y(yaw) rotates +X (patient left) toward +Z (camera) when yaw < 0
+    yaw = Math.atan2(wShZ, Math.max(0.015, wShX));
+    yaw = Math.max(-1.52, Math.min(1.52, yaw));
 
     if (worldLms[23] && worldLms[24]) {
       const wTopY = (worldLms[11].y + worldLms[12].y) * 0.5;
       const wTopZ = (worldLms[11].z + worldLms[12].z) * 0.5;
       const wBotY = (worldLms[23].y + worldLms[24].y) * 0.5;
       const wBotZ = (worldLms[23].z + worldLms[24].z) * 0.5;
-      // Leaning shoulders forward (wTopZ < wBotZ) tilts +Y toward +Z -> positive X rotation
       pitch = Math.atan2(wBotZ - wTopZ, Math.max(0.1, wBotY - wTopY));
       pitch = Math.max(-0.55, Math.min(0.55, pitch));
     }
   }
 
-  // In Supine (lying flat) mode, suppress spurious standing-gravity pitch drift
+  // In Supine (lying flat) mode, damp spurious gravity pitch drift while preserving intentional 45°/90° angle turns
   if (S.posture === "supine") {
     pitch *= 0.25;
-    yaw *= 0.65;
+    if (pendingAngleKey !== "oblique" && pendingAngleKey !== "side" && Math.abs(yaw) < 0.55) {
+      yaw *= 0.65;
+    }
   }
 
   const userRollRad = (S.froll * Math.PI) / 180;
   const euler = new THREE.Euler(pitch, yaw, inPlaneRoll + userRollRad, "ZXY");
   tmpQ.setFromEuler(euler);
 
-  // Estimate depth (cm) from apparent shoulder width vs real skeletal shoulder width (~34.76 cm)
+  // Estimate depth (cm) using un-foreshortened scale: seamlessly blends to torso length in 45°/90° side views!
   const skelShWidth = Math.abs(META.anchors[11][0] - META.anchors[12][0]);
+  const skelTorsoLen = Math.abs(META.anchors[11][1] - META.anchors[23][1]);
   const fovRad = (cam.fov * Math.PI) / 180;
   const halfTan = Math.tan(fovRad * 0.5);
-  const zEst = -Math.max(42, Math.min(340, skelShWidth / Math.max(0.06, shWidth * halfTan * 2)));
+  const cosYaw = Math.max(0.24, Math.abs(Math.cos(yaw)));
+
+  const zFromSh = skelShWidth / Math.max(0.06, (shWidth / cosYaw) * halfTan * 2);
+  const zFromLen = hpOk ? (skelTorsoLen / Math.max(0.08, torsoLen * halfTan * 2)) : zFromSh;
+  const sideBlend = hpOk ? Math.min(1, Math.max(0, (Math.abs(yaw) - 0.35) / 0.55)) : 0;
+  const zEst = -Math.max(42, Math.min(340, zFromSh * (1 - sideBlend) + zFromLen * sideBlend));
 
   // Rough 3D translation centered on torso midpoint
   const midX = (shMid.x * 0.72 + hpMid.x * 0.28);
   const midY = (shMid.y * 0.72 + hpMid.y * 0.28);
   tmpP.set(midX * (-zEst) * halfTan * 2, midY * (-zEst) * halfTan * 2, zEst);
 
-  // Anisotropic torso aspect auto-fit when both shoulders & hips are visible
-  const ratioTarget = hpOk ? Math.max(0.82, Math.min(1.22, (torsoLen / shWidth) / 1.34)) : 1.0;
+  // Guard torso aspect auto-fit against horizontal shoulder foreshortening during 45°/90° turns
+  const unforeshortenedSh = shWidth / Math.max(0.35, Math.abs(Math.cos(yaw)));
+  const rawRatio = hpOk ? Math.max(0.82, Math.min(1.22, (torsoLen / Math.max(0.06, unforeshortenedSh)) / 1.34)) : 1.0;
+  const ratioTarget = rawRatio * (1 - sideBlend) + 1.0 * sideBlend;
 
   const stabOn = S.stabilize && mode === "live" && !opts.instant;
   const k = Math.max(0.5, Math.min(1.6, S.smooth || 1.0));
@@ -1286,7 +1442,7 @@ function updateTorsoFromPose(lms, worldLms, opts = {}) {
   tmpS.set(1, torso.autoScaleY, 1);
   tmpM.compose(torso.pos, torso.quat, tmpS);
 
-  // 2D screen-space affine pinning (locks 3D shoulders & hips cleanly onto live video landmarks)
+  // 2D screen-space affine pinning (locks 3D shoulders & hips cleanly onto live video landmarks across 0°–90°)
   const anchorPairs = [
     [META.anchors[11], [shL.x * 2 - 1, 1 - shL.y * 2]],
     [META.anchors[12], [shR.x * 2 - 1, 1 - shR.y * 2]],
@@ -1360,6 +1516,31 @@ function drawHud(g, lens, handPts, poseLms, nowMs) {
     g.beginPath();
     g.arc(lens.x, lens.y, lens.r, 0, Math.PI * 2);
     g.stroke();
+  }
+
+  // POI Zoom-Lock Tracker Reticle in Live Mode
+  if (mode === "live" && S.stabilize && S.poiLock && stabilizer.activePoi && torso.found) {
+    const px = isMirrored() ? (1 - stabilizer.activePoi.x) * W : stabilizer.activePoi.x * W;
+    const py = stabilizer.activePoi.y * H;
+    const r = 18;
+    const c = 7;
+    g.save();
+    g.strokeStyle = stabilizer.isLocked ? "rgba(74, 222, 128, 0.88)" : "rgba(103, 213, 255, 0.88)";
+    g.lineWidth = 1.8;
+    g.beginPath();
+    g.moveTo(px - r, py - r + c); g.lineTo(px - r, py - r); g.lineTo(px - r + c, py - r);
+    g.moveTo(px + r - c, py - r); g.lineTo(px + r, py - r); g.lineTo(px + r, py - r + c);
+    g.moveTo(px - r, py + r - c); g.lineTo(px - r, py + r); g.lineTo(px - r + c, py + r);
+    g.moveTo(px + r - c, py + r); g.lineTo(px + r, py + r); g.lineTo(px + r, py + r - c);
+    g.stroke();
+    g.fillStyle = g.strokeStyle;
+    g.beginPath();
+    g.arc(px, py, 2.2, 0, Math.PI * 2);
+    g.fill();
+    g.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+    g.textAlign = "center";
+    g.fillText(stabilizer.customPoiRel ? "CUSTOM POI LOCK" : "POI LOCK", px, py - r - 5);
+    g.restore();
   }
 
   // Optional 33-point MediaPipe body skeleton overlay
@@ -1737,12 +1918,13 @@ function updateTelemetryBox(handPts) {
     ["posture", S.posture === "supine" ? "Lying Flat (Supine)" : "Standing / Sitting"],
     ["protocol", `${proto.badge} (${S.colorStd.toUpperCase()}) · ${S.sex === "female" ? "Female" : "Male"}${S.activeLead ? " · " + S.activeLead : ""}`],
     ["overlay", S.verifyOnly ? "Verify Pads Only" : (S.style === "solid" ? "Solid Anatomy" : "X-Ray Anatomy")],
+    ["sensors", `${oisInfo.label} · Gyro ${sensorStabilizer.hasData ? "Live" : sensorStabilizer.status}`],
   ];
   if (mode === "live" || mode === "photo") {
     if (torso.found) {
       rows.push(
         ["tracking", torso.hipsVisible ? "Full torso (shoulders + hips)" : "Upper body (shoulders)"],
-        ["stability", mode === "photo" ? "100% (Static Photo)" : isFrozen ? "Frozen Frame" : S.stabilize ? `${Math.round(stabilizer.stability * 100)}% (${stabilizer.isLocked ? "Locked" : "Settling"})` : "Off (Raw)"],
+        ["stability", mode === "photo" ? "100% (Static Photo)" : isFrozen ? "Frozen Frame" : S.stabilize ? `${Math.round(stabilizer.stability * 100)}% (${S.poiLock ? "POI " + getEffectiveStabilizerZoom().toFixed(2) + "×" : "Anti-Shake"})` : "Off (Raw)"],
         ["distance", `${Math.round(-torso.pos.z)} cm (est.)`],
         ["yaw / pitch", `${Math.round(torso.yawDeg)}° / ${Math.round(torso.pitchDeg)}° (roll ${Math.round(torso.rollDeg)}°)`],
         ["screen fit", `scale ${torso.fitS.toFixed(2)}, Y-ratio ${torso.autoScaleY.toFixed(2)}`]
@@ -1758,7 +1940,7 @@ function updateTelemetryBox(handPts) {
   code.textContent = rows.map(([k, v]) => `${k.padEnd(13)} ${v}`).join("\n");
 }
 
-// ------------------------------ Freeze Frame & Measurable ECG Guide Capture ------------------------------
+// ------------------------------ Freeze Frame & Multi-Angle ECG Blueprint Studio ------------------------------
 function initGuideCapture() {
   if (guideCapture) return;
   const dialog = $("captureModal");
@@ -1767,10 +1949,19 @@ function initGuideCapture() {
     dialog,
     canvas: $("captureCanvas"),
     tableBody: $("captureTableBody"),
+    tableHeadRow: $("captureTableHeadRow"),
     summaryEl: $("captureSummary"),
     scaleBadgeEl: $("captureScaleBadge"),
     toolHintEl: $("captureToolHint"),
     printImg: $("printSheetImg"),
+    btnAngleFront: $("btnAngleFront"),
+    btnAngleOblique: $("btnAngleOblique"),
+    btnAngleSide: $("btnAngleSide"),
+    btnCaptureAngleAction: $("btnCaptureAngleAction"),
+    btnUploadAnglePhoto: $("btnUploadAnglePhoto"),
+    anglePhotoInput: $("anglePhotoInput"),
+    btnAutoAll3: $("btnAutoAll3"),
+    angleFocusHintEl: $("angleFocusHint"),
     calModeEl: $("capCalMode"),
     sexEl: $("capSexSelect"),
     heightRow: $("capHeightRow"),
@@ -1780,12 +1971,17 @@ function initGuideCapture() {
     refObjRow: $("capRefObjRow"),
     refPresetEl: $("capRefPreset"),
     refCmInput: $("capRefCmInput"),
+    refOriginEl: $("capRefOrigin"),
+    customRefRow: $("capCustomRefRow"),
+    customRefLabelEl: $("capCustomRefLabel"),
+    btnClearCustomRef: $("btnClearCustomRef"),
     chkXray: $("capShowXray"),
     chkGuides: $("capShowGuides"),
     chkScaleBar: $("capShowScaleBar"),
     chkFlip: $("capFlipH"),
     chkLightPrint: $("capLightPrint"),
     btnToolAnchor: $("btnToolAnchor"),
+    btnToolRefPt: $("btnToolRefPt"),
     btnToolMeasure: $("btnToolMeasure"),
     btnToolCalib: $("btnToolCalib"),
     btnResetAnchors: $("btnResetAnchors"),
@@ -1804,10 +2000,15 @@ function initGuideCapture() {
     btnStepSpeak: $("btnStepSpeak"),
     limbBannerEl: $("capLimbBanner"),
     btnDownloadPng: $("btnDownloadGuidePng"),
+    btnDownloadSinglePng: $("btnDownloadSinglePng"),
     btnPrintPdf: $("btnPrintGuide"),
     btnVerifyOverlay: $("btnVerifyOverlay"),
     btnClose: $("btnCaptureClose"),
     btnCloseFoot: $("btnCaptureCloseFoot"),
+  }, {
+    onRequestAngleCapture: angleKey => handleRequestAngleCapture(angleKey),
+    onUploadAnglePhoto: (angleKey, file) => handleUploadAnglePhoto(angleKey, file),
+    onAutoCaptureDemoAngles: () => autoCaptureAllDemoAngles(),
   });
 }
 
@@ -1826,16 +2027,112 @@ function toggleFreeze(forceState) {
     autoCaptureReadySince = 0;
     autoCaptureFired = false;
     stabilizer.reset();
+    sensorStabilizer.reset();
     video.play().catch(() => {});
     setStatus("Live camera resumed — stabilizing torso lock…", "ok");
   }
   updateCaptureAndStabilityUI();
 }
 
-function openCaptureGuide() {
+function applyDemoMatrixForOrbit(yawRad, pitchRad) {
+  const rollBase = (S.froll * Math.PI) / 180;
+  if (baseProj) {
+    cam.projectionMatrix.copy(baseProj);
+    cam.projectionMatrixInverse.copy(baseProj).invert();
+  }
+  const euler = new THREE.Euler(pitchRad, yawRad, rollBase, "YXZ");
+  tmpQ.setFromEuler(euler);
+  tmpP.set(0, 2.2, -orbit.dist);
+  tmpS.set(1, 1, 1);
+  tmpM.compose(tmpP, tmpQ, tmpS);
+  fitM.makeScale(S.fs * S.fw, S.fs * S.fh, S.fs * S.fd).setPosition(S.fx, S.fy, S.fz);
+  torsoGroup.matrix.copy(tmpM).multiply(fitM);
+  torsoGroup.matrixWorldNeedsUpdate = true;
+  torsoGroup.visible = true;
+}
+
+function buildCaptureContext(overrides = {}) {
+  const orderedIds = new Set(getProtocolSpec(S.ecgMode).order);
+  const visibleLeads = ecgObjects
+    .filter(obj => orderedIds.has(obj.lead.id))
+    .map(obj => {
+      tmpN.copy(obj.norm).transformDirection(torsoGroup.matrix);
+      return {
+        lead: obj.lead,
+        code: getLeadCode(obj.lead),
+        altCode: S.colorStd === "iec" ? obj.lead.id : obj.lead.iec,
+        color: getLeadColor(obj.lead),
+        facing: tmpN.z,
+        localVecArr: obj.holder.position.toArray(),
+      };
+    });
+
+  const capMode = overrides.mode || mode;
+  const yawDeg = capMode === "demo"
+    ? Math.round(((overrides.demoYaw ?? orbit.yaw) * 180) / Math.PI)
+    : Math.round(torso.yawDeg || 0);
+
+  return {
+    width: W,
+    height: H,
+    mode: capMode,
+    mirrored: overrides.mirrored !== undefined ? overrides.mirrored : isMirrored(),
+    video,
+    photoStage: overrides.photoStage || photoStage,
+    glCanvas: $("gl"),
+    renderCleanXray: () => {
+      // Ensure subtle ribcage/sternum X-ray renders cleanly into blueprint even if Verify Pads Only was toggled
+      for (const k in meshes) {
+        const { mesh, layer } = meshes[k];
+        mesh.visible = layer === "veil" ? false : (S.verifyOnly ? (layer === "ribcage" || layer === "outline") : !!S[layer]);
+      }
+      ecgGroup.visible = false;
+      renderer.render(scene, cam);
+    },
+    projectLocal: arr => projectLocalToHud(tmpN.fromArray(arr)),
+    leads: visibleLeads,
+    ecgMode: S.ecgMode,
+    colorStd: S.colorStd,
+    posture: S.posture,
+    sex: S.sex,
+    scaleX: S.fs * S.fw,
+    scaleY: S.fs * S.fh * (capMode === "demo" ? 1 : torso.autoScaleY),
+    scaleZ: S.fs * S.fd,
+    anchors: META.anchors,
+    landmarks: META.landmarks,
+    yawDeg,
+    onSexChange: nextSex => {
+      S.sex = nextSex;
+      saveSettings();
+      syncUI();
+    },
+    onVerify: () => {
+      S.verifyOnly = true;
+      saveSettings();
+      syncUI();
+      setStatus("Verify Pads Mode active — align stuck electrodes inside the live target rings.", "ok");
+    },
+    onClose: overrides.onClose || null,
+  };
+}
+
+function inferAngleKeyFromYaw(yawDeg) {
+  if (yawDeg <= -56) return "side";
+  if (yawDeg <= -24) return "oblique";
+  return "front";
+}
+
+function openCaptureGuide(explicitAngleKey = null) {
   if (!guideCapture) initGuideCapture();
   if (!guideCapture || !META || !renderer || !torsoGroup || !torsoGroup.visible) return;
   if ((mode === "live" || mode === "photo") && !torso.found) return;
+
+  const targetAngle = explicitAngleKey || pendingAngleKey || (
+    mode === "demo"
+      ? inferAngleKeyFromYaw((orbit.yaw * 180) / Math.PI)
+      : inferAngleKeyFromYaw(torso.yawDeg || 0)
+  );
+  pendingAngleKey = null;
 
   const wasFrozen = isFrozen;
   const autoFreeze = mode === "live" && !isFrozen;
@@ -1847,71 +2144,181 @@ function openCaptureGuide() {
     updateCaptureAndStabilityUI();
   }
 
-  const orderedIds = new Set(getProtocolSpec(S.ecgMode).order);
-  const visibleLeads = ecgObjects
-    .filter(obj => orderedIds.has(obj.lead.id))
-    .map(obj => ({
-      lead: obj.lead,
-      code: getLeadCode(obj.lead),
-      altCode: S.colorStd === "iec" ? obj.lead.id : obj.lead.iec,
-      color: getLeadColor(obj.lead),
-      localVecArr: obj.holder.position.toArray(),
-    }));
-
   const prevEcgVis = ecgGroup.visible;
   const prevMeshVis = {};
   for (const k in meshes) prevMeshVis[k] = meshes[k].mesh.visible;
 
   try {
-    guideCapture.captureAndOpen({
-      width: W,
-      height: H,
-      mode,
-      mirrored: isMirrored(),
-      video,
-      photoStage,
-      glCanvas: $("gl"),
-      renderCleanXray: () => {
-        // Ensure subtle ribcage/sternum X-ray renders cleanly into blueprint even if Verify Pads Only was toggled
-        for (const k in meshes) {
-          const { mesh, layer } = meshes[k];
-          mesh.visible = layer === "veil" ? false : (S.verifyOnly ? (layer === "ribcage" || layer === "outline") : !!S[layer]);
-        }
-        ecgGroup.visible = false;
-        renderer.render(scene, cam);
-      },
-      projectLocal: arr => projectLocalToHud(tmpN.fromArray(arr)),
-      leads: visibleLeads,
-      ecgMode: S.ecgMode,
-      colorStd: S.colorStd,
-      posture: S.posture,
-      sex: S.sex,
-      scaleX: S.fs * S.fw,
-      scaleY: S.fs * S.fh * (mode === "demo" ? 1 : torso.autoScaleY),
-      scaleZ: S.fs * S.fd,
-      anchors: META.anchors,
-      onSexChange: nextSex => {
-        S.sex = nextSex;
-        saveSettings();
-        syncUI();
-      },
-      onVerify: () => {
-        S.verifyOnly = true;
-        saveSettings();
-        syncUI();
-        setStatus("Verify Pads Mode active — align stuck electrodes inside the live target rings.", "ok");
-      },
+    const ctx = buildCaptureContext({
       onClose: () => {
         autoCaptureReadySince = 0;
-        if (autoFreeze && !wasFrozen && mode === "live") {
+        if (autoFreeze && !wasFrozen && mode === "live" && !pendingAngleKey) {
           toggleFreeze(false);
         }
       },
     });
+    guideCapture.captureAndOpen(ctx, targetAngle);
   } finally {
     for (const k in meshes) meshes[k].mesh.visible = prevMeshVis[k];
     ecgGroup.visible = prevEcgVis;
     renderer.render(scene, cam);
+  }
+}
+
+function handleRequestAngleCapture(angleKey) {
+  if (!guideCapture) return;
+  const spec = ANGLE_SPECS[angleKey] || ANGLE_SPECS.front;
+
+  if (mode === "demo") {
+    // Instantly rotate 3D demo torso to exact clinical angle and capture cleanly
+    const prevYaw = orbit.yaw;
+    const prevPitch = orbit.pitch;
+    const prevSway = orbit.autoSway;
+    const prevEcgVis = ecgGroup.visible;
+    const prevMeshVis = {};
+    for (const k in meshes) prevMeshVis[k] = meshes[k].mesh.visible;
+    try {
+      orbit.yaw = spec.demoYaw;
+      orbit.pitch = spec.demoPitch;
+      orbit.autoSway = false;
+      applyDemoMatrixForOrbit(spec.demoYaw, spec.demoPitch);
+      const ctx = buildCaptureContext({ demoYaw: spec.demoYaw });
+      guideCapture.captureAndOpen(ctx, angleKey);
+    } finally {
+      for (const k in meshes) meshes[k].mesh.visible = prevMeshVis[k];
+      ecgGroup.visible = prevEcgVis;
+      orbit.yaw = prevYaw;
+      orbit.pitch = prevPitch;
+      orbit.autoSway = prevSway;
+      applyDemoMatrixForOrbit(prevYaw, prevPitch);
+      renderer.render(scene, cam);
+    }
+    return;
+  }
+
+  if (mode === "live") {
+    // Close modal, unfreeze camera, and display guided multi-angle capture banner
+    pendingAngleKey = angleKey;
+    autoCaptureReadySince = 0;
+    autoCaptureFired = false;
+    if ($("captureModal")?.open) $("captureModal").close();
+    if (isFrozen) toggleFreeze(false);
+    updateCaptureAndStabilityUI();
+    setStatus(`${spec.title}: ${spec.instruction}`, "ok");
+    return;
+  }
+
+  // Photo mode: prompt user to select a photo taken from that angle
+  if ($("anglePhotoInput")) {
+    guideCapture.activeAngle = angleKey;
+    $("anglePhotoInput").click();
+  }
+}
+
+function autoCaptureAllDemoAngles() {
+  if (mode !== "demo" || !guideCapture || !META || !renderer) return;
+  const prevYaw = orbit.yaw;
+  const prevPitch = orbit.pitch;
+  const prevSway = orbit.autoSway;
+  const prevEcgVis = ecgGroup.visible;
+  const prevMeshVis = {};
+  for (const k in meshes) prevMeshVis[k] = meshes[k].mesh.visible;
+  try {
+    for (const key of ["front", "oblique", "side"]) {
+      const spec = ANGLE_SPECS[key];
+      applyDemoMatrixForOrbit(spec.demoYaw, spec.demoPitch);
+      const ctx = buildCaptureContext({ demoYaw: spec.demoYaw });
+      guideCapture.captureSlot(ctx, key);
+    }
+    guideCapture.openExisting("front");
+  } finally {
+    for (const k in meshes) meshes[k].mesh.visible = prevMeshVis[k];
+    ecgGroup.visible = prevEcgVis;
+    orbit.yaw = prevYaw;
+    orbit.pitch = prevPitch;
+    orbit.autoSway = prevSway;
+    applyDemoMatrixForOrbit(prevYaw, prevPitch);
+    renderer.render(scene, cam);
+  }
+}
+
+async function handleUploadAnglePhoto(angleKey, file) {
+  if (!guideCapture || !file) return;
+  const url = URL.createObjectURL(file);
+  const prevMode = mode;
+  const prevPoseMode = poseRunningMode;
+  const prevEcgVis = ecgGroup ? ecgGroup.visible : true;
+  const prevMeshVis = {};
+  for (const k in meshes) prevMeshVis[k] = meshes[k].mesh.visible;
+  const prevMatrix = torsoGroup ? torsoGroup.matrix.clone() : null;
+  const prevProj = cam ? cam.projectionMatrix.clone() : null;
+  const prevTorso = {
+    found: torso.found,
+    pos: torso.pos ? torso.pos.clone() : null,
+    quat: torso.quat ? torso.quat.clone() : null,
+    autoScaleY: torso.autoScaleY,
+    fitS: torso.fitS,
+    fitX: torso.fitX,
+    fitY: torso.fitY,
+    yawDeg: torso.yawDeg,
+  };
+
+  try {
+    setStatus(`Analyzing ${ANGLE_SPECS[angleKey].shortLabel} photo with MediaPipe…`);
+    await ensureEngineReady();
+    const img = new Image();
+    await new Promise((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error("Could not decode uploaded angle photo."));
+      img.src = url;
+    });
+
+    await loadPoseTracker("IMAGE");
+    const pr = poseTracker.detect(img);
+    const rawPose = pr.landmarks && pr.landmarks[0];
+    const worldLms = pr.worldLandmarks && pr.worldLandmarks[0];
+    if (!rawPose) {
+      setStatus(`No torso detected in ${ANGLE_SPECS[angleKey].shortLabel} photo. Try a clearer upper-body shot.`, "warn");
+      return;
+    }
+
+    const mapped = mapMediaLandmarksToStage(rawPose, img.naturalWidth, img.naturalHeight);
+    torso.found = false;
+    updateTorsoFromPose(mapped, worldLms, { instant: true });
+
+    const ctx = buildCaptureContext({
+      mode: "photo",
+      mirrored: false,
+      photoStage: img,
+    });
+    guideCapture.captureAndOpen(ctx, angleKey);
+    setStatus(`Captured ${ANGLE_SPECS[angleKey].shortLabel} angle into multi-angle ECG blueprint.`, "ok");
+  } catch (err) {
+    setStatus("Angle photo scan failed: " + (err?.message || err), "bad");
+  } finally {
+    URL.revokeObjectURL(url);
+    if (prevMode === "live" && poseTracker && prevPoseMode === "VIDEO") {
+      try { await loadPoseTracker("VIDEO"); } catch { /* ignore */ }
+    }
+    if (prevTorso.pos && torso.pos) torso.pos.copy(prevTorso.pos);
+    if (prevTorso.quat && torso.quat) torso.quat.copy(prevTorso.quat);
+    torso.found = prevTorso.found;
+    torso.autoScaleY = prevTorso.autoScaleY;
+    torso.fitS = prevTorso.fitS;
+    torso.fitX = prevTorso.fitX;
+    torso.fitY = prevTorso.fitY;
+    torso.yawDeg = prevTorso.yawDeg;
+    if (prevMatrix && torsoGroup) {
+      torsoGroup.matrix.copy(prevMatrix);
+      torsoGroup.matrixWorldNeedsUpdate = true;
+    }
+    if (prevProj && cam) {
+      cam.projectionMatrix.copy(prevProj);
+      cam.projectionMatrixInverse.copy(prevProj).invert();
+    }
+    for (const k in meshes) meshes[k].mesh.visible = prevMeshVis[k];
+    if (ecgGroup) ecgGroup.visible = prevEcgVis;
+    if (renderer && scene && cam) renderer.render(scene, cam);
   }
 }
 
@@ -1930,6 +2337,10 @@ function stopSession() {
   }
   const capDlg = $("captureModal");
   if (capDlg && capDlg.open) capDlg.close();
+  if (guideCapture) guideCapture.clearAllAngles();
+  pendingAngleKey = null;
+  pickingPoi = false;
+  oisInfo = { supported: false, applied: false, label: "Standby" };
   isFrozen = false;
   frozenPose = null;
   lastPoseLms = null;
@@ -1937,7 +2348,9 @@ function stopSession() {
   autoCaptureReadySince = 0;
   autoCaptureFired = false;
   photoPoseDirty = true;
+  stabilizer.clearCustomPoi();
   stabilizer.reset();
+  sensorStabilizer.reset();
   applyStageAntiShake(false);
 
   video.pause();
@@ -1955,6 +2368,7 @@ function stopSession() {
   $("intro").hidden = false;
   $("stageTopbar").hidden = true;
   if ($("readinessBar")) $("readinessBar").hidden = true;
+  if ($("anglePromptBanner")) $("anglePromptBanner").hidden = true;
   if ($("stageBottomDock")) $("stageBottomDock").hidden = true;
   $("ecgStripCard").hidden = true;
   $("activeLeadHud").hidden = true;
@@ -2153,6 +2567,14 @@ async function startLiveCamera() {
       ? trackSettings.facingMode
       : null;
 
+    // Opportunistically enable phone hardware Optical Image Stabilization (OIS) + continuous AF/AE
+    oisInfo = await requestHardwareCameraOIS(stream);
+
+    // Arm phone IMU gyroscope sensor fusion automatically where no explicit iOS gesture prompt is required
+    if (S.gyro && !DeviceSensorStabilizer.needsPermissionPrompt()) {
+      sensorStabilizer.enable().then(() => updateSensorStatusLine());
+    }
+
     video.hidden = false;
     photoStage.hidden = true;
     video.srcObject = activeStream;
@@ -2211,7 +2633,14 @@ async function startLiveCamera() {
         const rawPose = pr.landmarks && pr.landmarks[0];
         const worldLms = pr.worldLandmarks && pr.worldLandmarks[0];
         const stagePose = rawPose ? mapMediaLandmarksToStage(rawPose, video.videoWidth, video.videoHeight) : null;
-        poseLms = stabilizer.process(stagePose, nowMs, S.stabilize);
+        const gyroOff = (S.gyro && sensorStabilizer.hasData) ? sensorStabilizer.getOffset(nowMs) : null;
+        poseLms = stabilizer.process(stagePose, nowMs, {
+          enabled: S.stabilize,
+          poiLock: S.poiLock,
+          zoom: getEffectiveStabilizerZoom(),
+          gyroOffset: gyroOff,
+          mirrored: isMirrored(),
+        });
         if (poseLms && updateTorsoFromPose(poseLms, worldLms)) {
           lastPoseLms = poseLms;
           lastWorldLms = worldLms;
@@ -2244,6 +2673,7 @@ async function startLiveCamera() {
         stability: stabilizer.stability,
         stabilizeEnabled: S.stabilize,
         distanceCm: torso.pos ? -torso.pos.z : 80,
+        targetAngle: pendingAngleKey || "front",
       });
       say(readiness.hint, readiness.ready ? "ok" : torso.found ? "" : "warn");
 
@@ -2335,7 +2765,12 @@ async function startMediaScan(fileOrUrl) {
           const rawPose = pr.landmarks && pr.landmarks[0];
           const worldLms = pr.worldLandmarks && pr.worldLandmarks[0];
           const stagePose = rawPose ? mapMediaLandmarksToStage(rawPose, video.videoWidth, video.videoHeight) : null;
-          poseLms = stabilizer.process(stagePose, nowMs, S.stabilize);
+          poseLms = stabilizer.process(stagePose, nowMs, {
+            enabled: S.stabilize,
+            poiLock: S.poiLock,
+            zoom: getEffectiveStabilizerZoom(),
+            mirrored: false,
+          });
           if (poseLms && updateTorsoFromPose(poseLms, worldLms)) {
             lastPoseLms = poseLms;
             lastWorldLms = worldLms;
