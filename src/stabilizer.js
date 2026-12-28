@@ -357,10 +357,11 @@ export class TorsoStabilizer {
 
   /**
    * Filter stage-mapped landmarks, compute stability score, and output zoom-safe
-   * POI counter-movement translation fused with optional IMU gyro offset.
-   * @param {Array} lms          33 stage-normalized MediaPipe landmarks (unmirrored)
+   * POI counter-movement translation fused with optional IMU gyro offset and
+   * optional optical skin-marker POI (dot / bullseye / fiducial sticker).
+   * @param {Array|null} lms     33 stage-normalized MediaPipe landmarks (unmirrored), or null in close-up marker-only mode
    * @param {number} nowMs
-   * @param {object} opts        { enabled, poiLock, zoom, gyroOffset, mirrored }
+   * @param {object} opts        { enabled, poiLock, zoom, gyroOffset, mirrored, opticalPoi }
    */
   process(lms, nowMs, opts = {}) {
     const cfg = typeof opts === "boolean" ? { enabled: opts } : (opts || {});
@@ -369,8 +370,12 @@ export class TorsoStabilizer {
     const zoom = Math.max(1.04, Math.min(1.85, cfg.zoom || (poiLock ? 1.24 : 1.08)));
     const gyroOffset = cfg.gyroOffset || null;
     const mirrored = Boolean(cfg.mirrored);
+    const opticalPoi = cfg.opticalPoi && Number.isFinite(cfg.opticalPoi.x) && Number.isFinite(cfg.opticalPoi.y)
+      ? cfg.opticalPoi
+      : null;
 
-    if (!lms || !lms[11] || !lms[12]) {
+    const hasPose = Boolean(lms && lms[11] && lms[12]);
+    if (!hasPose && !opticalPoi) {
       this.stability *= 0.82;
       this.stableSince = 0;
       this.activePoi = null;
@@ -380,9 +385,9 @@ export class TorsoStabilizer {
     }
 
     const tSec = nowMs * 0.001;
-    const out = lms.slice();
+    const out = hasPose ? lms.slice() : null;
 
-    if (enabled) {
+    if (hasPose && enabled) {
       for (const k of this.keys) {
         const p = lms[k];
         if (!p) continue;
@@ -400,26 +405,31 @@ export class TorsoStabilizer {
       }
     }
 
-    const rawPoi = this._computePoiFromLms(lms);
-    const filtPoi = this._computePoiFromLms(out);
+    const rawPoi = opticalPoi || this._computePoiFromLms(lms);
+    const filtPoi = opticalPoi || this._computePoiFromLms(out);
     this.activePoi = filtPoi;
 
-    // Measure stability from POI velocity + torso scale change
-    const shL = out[11], shR = out[12];
-    const sw = Math.hypot(shL.x - shR.x, shL.y - shR.y);
+    // Measure stability from POI velocity + optional torso shoulder span change
+    let sw = 0.25;
+    if (hasPose) {
+      const shL = out[11], shR = out[12];
+      sw = Math.hypot(shL.x - shR.x, shL.y - shR.y);
+    } else if (this.prevAnchor) {
+      sw = this.prevAnchor.sw;
+    }
 
     if (!this.prevAnchor) {
       this.prevAnchor = { cx: filtPoi.x, cy: filtPoi.y, sw, t: tSec };
       this.slowX = rawPoi.x;
       this.slowY = rawPoi.y;
-      this.stability = 0.25;
+      this.stability = opticalPoi ? 0.55 : 0.25;
     } else {
       const dt = Math.max(1 / 120, Math.min(0.2, tSec - this.prevAnchor.t));
       const dPos = Math.hypot(filtPoi.x - this.prevAnchor.cx, filtPoi.y - this.prevAnchor.cy);
       this.residualNorm = dPos;
-      const speed = (dPos + Math.abs(sw - this.prevAnchor.sw) * 1.1) / dt;
+      const speed = (dPos + (hasPose ? Math.abs(sw - this.prevAnchor.sw) * 1.1 : 0)) / dt;
       const frameScore = Math.max(0, Math.min(1, 1 - (speed - 0.015) / 0.17));
-      this.stability += (frameScore - this.stability) * 0.16;
+      this.stability += (frameScore - this.stability) * (opticalPoi ? 0.24 : 0.16);
       this.prevAnchor = { cx: filtPoi.x, cy: filtPoi.y, sw, t: tSec };
 
       if (this.stability > 0.72) {

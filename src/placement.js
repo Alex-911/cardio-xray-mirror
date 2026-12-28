@@ -356,6 +356,8 @@ export function computePlacementMetrics({
   shoulderCm = 36.5,
   refObjCm = 8.56,
   calibSegmentPx = 0,
+  markerPxPerCm = 0,
+  markerLabel = "",
   rawPxPerModelCm = 12,
   scaleX = 1,
   scaleY = 1,
@@ -378,7 +380,12 @@ export function computePlacementMetrics({
   let pxPerCm = effectiveRawPxPerModelCm;
   let basisLabel = "";
 
-  if (calMode === "object" && calibSegmentPx > 6 && refObjCm > 0) {
+  if (calMode === "marker" && markerPxPerCm > 0.5) {
+    pxPerCm = markerPxPerCm;
+    unitRatio = effectiveRawPxPerModelCm / pxPerCm;
+    const estSh = (modelShCm * unitRatio).toFixed(1);
+    basisLabel = `${markerLabel || "Skin Marker"} (Auto Scale) · Est. Shoulders ${estSh} cm`;
+  } else if (calMode === "object" && calibSegmentPx > 6 && refObjCm > 0) {
     pxPerCm = calibSegmentPx / refObjCm;
     unitRatio = effectiveRawPxPerModelCm / pxPerCm;
     const estSh = (modelShCm * unitRatio).toFixed(1);
@@ -390,6 +397,8 @@ export function computePlacementMetrics({
     pxPerCm = effectiveRawPxPerModelCm / Math.max(0.25, unitRatio);
     if (calMode === "shoulder") {
       basisLabel = `Measured Shoulders ${targetShCm.toFixed(1)} cm`;
+    } else if (calMode === "marker") {
+      basisLabel = `No optical marker locked (fallback: Height ${Math.round(heightCm)} cm)`;
     } else if (calMode === "object") {
       basisLabel = `Awaiting 2-pt card/ruler drag (Height ${Math.round(heightCm)} cm · ${sex === "female" ? "Female" : "Male"})`;
     } else {

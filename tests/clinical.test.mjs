@@ -351,5 +351,167 @@ test("TorsoStabilizer POI Zoom-Lock counters chest drift within zoom-safe bounds
   assert.ok(stab.shakeOffset.y < 0, "Counter-movement Y must oppose downward drift");
   assert.ok(Math.abs(stab.shakeOffset.x) <= maxSafe, "Counter-movement X must stay inside zoom-safe bounds");
   assert.ok(Math.abs(stab.shakeOffset.y) <= maxSafe, "Counter-movement Y must stay inside zoom-safe bounds");
+
+  // Close-up optical POI lock continues stabilizing even when MediaPipe landmarks are null
+  const closeStab = new TorsoStabilizer();
+  for (let i = 0; i < 12; i++) {
+    closeStab.process(null, i * 33, { enabled: true, poiLock: true, zoom: 1.25, opticalPoi: { x: 0.56, y: 0.52 } });
+  }
+  assert.equal(closeStab.isLocked, true);
+  assert.ok(closeStab.shakeOffset.x < 0, "Optical POI right of center should shift viewport left");
 });
+
+import {
+  CLINICAL_TAGS,
+  getTagGrid6x6,
+  solveHomography,
+  applyHomography,
+  detectFiducialMarkers,
+  detectDarkDotInRoi,
+  autoDetectBullseyeDots,
+  RoundDotTracker,
+  computeDotScalePxPerCm,
+} from "../src/marker_tracker.js";
+import { buildStickerSheetSvg } from "../src/sticker_sheet.js";
+
+// Synthetic pinhole camera renderer for a square fiducial tag in grayscale buffer
+function drawSyntheticTagInGray(gray, w, h, tagId, dstCorners) {
+  const grid = getTagGrid6x6(tagId);
+  // Compute inverse homography: image pixel -> canonical [-1..7] (including 1-cell white quiet zone)
+  const invH = solveHomography(dstCorners, [[0, 0], [6, 0], [6, 6], [0, 6]]);
+  let minX = w, maxX = 0, minY = h, maxY = 0;
+  for (const [x, y] of dstCorners) {
+    minX = Math.min(minX, Math.floor(x) - 18);
+    maxX = Math.max(maxX, Math.ceil(x) + 18);
+    minY = Math.min(minY, Math.floor(y) - 18);
+    maxY = Math.max(maxY, Math.ceil(y) + 18);
+  }
+  minX = Math.max(0, minX); maxX = Math.min(w - 1, maxX);
+  minY = Math.max(0, minY); maxY = Math.min(h - 1, maxY);
+
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      const p = applyHomography(invH, x + 0.5, y + 0.5);
+      if (p.x >= -1.0 && p.x <= 7.0 && p.y >= -1.0 && p.y <= 7.0) {
+        if (p.x >= 0 && p.x < 6 && p.y >= 0 && p.y < 6) {
+          const c = Math.min(5, Math.floor(p.x));
+          const r = Math.min(5, Math.floor(p.y));
+          gray[y * w + x] = grid[r][c] === 1 ? 245 : 22;
+        } else {
+          gray[y * w + x] = 248; // white quiet zone
+        }
+      }
+    }
+  }
+}
+
+test("4x4 clinical fiducial detector decodes Tag #0, #1, #2 across rotations and recovers accurate 6-DoF depth & scale", () => {
+  const w = 360, h = 280;
+  const fovDeg = 56;
+  const f = (h * 0.5) / Math.tan(((fovDeg * Math.PI) / 180) * 0.5);
+  const tagSizeCm = 3.0; // 30 mm
+  const distCm = 36.0;   // 36 cm camera distance -> expected edge ~ (3/36)*f = 21.9 px? Let's use 24 cm -> ~33 px edge
+  const trueZ = 22.0;
+  const halfPx = (tagSizeCm * 0.5 / trueZ) * f;
+  const cx = 180, cy = 140;
+
+  // Test all 3 tags + 90 deg rotation invariance
+  for (const tag of CLINICAL_TAGS) {
+    for (const rotStep of [0, 1, 2, 3]) {
+      const gray = new Uint8Array(w * h).fill(168); // warm skin mid-tone
+      const base = [
+        [cx - halfPx, cy - halfPx],
+        [cx + halfPx, cy - halfPx],
+        [cx + halfPx, cy + halfPx],
+        [cx - halfPx, cy + halfPx],
+      ];
+      // Rotate corners CW by rotStep
+      const dst = [
+        base[rotStep % 4],
+        base[(rotStep + 1) % 4],
+        base[(rotStep + 2) % 4],
+        base[(rotStep + 3) % 4],
+      ];
+      drawSyntheticTagInGray(gray, w, h, tag.id, dst);
+
+      const dets = detectFiducialMarkers(gray, w, h, { isGray: true, tagSizeMm: 30, fovDeg });
+      assert.equal(dets.length, 1, `Should detect exactly 1 tag for id=${tag.id} rot=${rotStep}`);
+      const d = dets[0];
+      assert.equal(d.id, tag.id);
+      assert.ok(Math.hypot(d.center[0] - cx, d.center[1] - cy) < 1.2, "Sub-pixel tag center accuracy");
+      assert.ok(Math.hypot(d.corners[0][0] - dst[0][0], d.corners[0][1] - dst[0][1]) < 2.2, `Canonical TL corner must track rotation rot=${rotStep}`);
+      assert.ok(d.pose && Math.abs(d.pose.distanceCm - trueZ) < 1.8, `Recovered depth ${d.pose?.distanceCm} should match ${trueZ} cm`);
+      const expectedPxPerCm = f / trueZ;
+      assert.ok(Math.abs(d.pose.pxPerCm - expectedPxPerCm) / expectedPxPerCm < 0.08, "Optical px/cm scale within 8%");
+    }
+  }
+});
+
+test("RoundDotTracker tracks both plain matte black dots and auto-detected concentric bullseye stickers with cm scale", () => {
+  const w = 320, h = 240;
+  const drawCircle = (gray, cx, cy, r, val) => {
+    for (let y = Math.max(0, Math.floor(cy - r - 1)); y <= Math.min(h - 1, Math.ceil(cy + r + 1)); y++) {
+      for (let x = Math.max(0, Math.floor(cx - r - 1)); x <= Math.min(w - 1, Math.ceil(cx + r + 1)); x++) {
+        if (Math.hypot(x - cx, y - cy) <= r) gray[y * w + x] = val;
+      }
+    }
+  };
+
+  // 1. Plain matte black dot on skin (14 px diameter) -> tap-to-lock
+  const plainGray = new Uint8Array(w * h).fill(158);
+  drawCircle(plainGray, 162.4, 98.2, 7.0, 20);
+  const plainDet = detectDarkDotInRoi(plainGray, w, h, 166, 102, 26);
+  assert.ok(plainDet, "Plain black dot should lock inside ROI");
+  assert.ok(Math.hypot(plainDet.x - 162.4, plainDet.y - 98.2) < 1.0);
+  assert.ok(Math.abs(plainDet.diamPx - 14.0) < 1.6);
+
+  // 2. Two concentric bullseye stickers (white ring r=14, black core r=7, spaced 80 px apart = 10 cm -> 8 px/cm)
+  const bullGray = new Uint8Array(w * h).fill(135);
+  drawCircle(bullGray, 160, 72, 14, 246);
+  drawCircle(bullGray, 160, 72, 7, 18);
+  drawCircle(bullGray, 160, 152, 14, 246);
+  drawCircle(bullGray, 160, 152, 7, 18);
+
+  const autoFound = autoDetectBullseyeDots(bullGray, w, h, { isGray: true, maxDots: 2 });
+  assert.equal(autoFound.length, 2, "Should auto-detect both concentric bullseye dots");
+  assert.equal(autoFound[0].isBullseye, true);
+  assert.ok(autoFound[0].y < autoFound[1].y, "Primary dot should be ordered above secondary dot");
+
+  const tracker = new RoundDotTracker();
+  const res = tracker.update(bullGray, w, h, 1000, { autoBullseye: true });
+  assert.ok(res.primary && res.secondary);
+
+  const sc2 = computeDotScalePxPerCm({
+    primary: res.primary,
+    secondary: res.secondary,
+    stageW: w,
+    stageH: h,
+    dotSizeMm: 10,
+    dotSpacingCm: 10,
+  });
+  assert.ok(Math.abs(sc2.pxPerCm - 8.0) < 0.3, `2-dot spacing px/cm=${sc2.pxPerCm} should equal 8.0`);
+
+  // Verify optical marker calibration plugs cleanly into computePlacementMetrics
+  const leadItems = META.ecgLeads.map(l => ({ ...l, code: l.id, altCode: l.iec, color: l.ahaColor, localPos: l.pos }));
+  const mMarker = computePlacementMetrics({
+    leads: leadItems,
+    ecgMode: "12-std",
+    calMode: "marker",
+    markerPxPerCm: 16.0,
+    markerLabel: "TAG #0 (30 mm)",
+    rawPxPerModelCm: 16.0,
+  });
+  assert.ok(Math.abs(mMarker.pxPerCm - 16.0) < 1e-6);
+  assert.match(mMarker.basisLabel, /TAG #0 \(30 mm\)/);
+
+  // Verify 1:1 Printable Sticker Sheet SVG includes millimeter units, ruler, all 3 tags, and bullseyes
+  const svg = buildStickerSheetSvg();
+  assert.match(svg, /width="204mm" height="272mm"/);
+  assert.match(svg, /10\.0 cm \(100 mm\)/);
+  assert.match(svg, /data-tag-id="0"/);
+  assert.match(svg, /data-tag-id="1"/);
+  assert.match(svg, /data-tag-id="2"/);
+  assert.match(svg, /data-bullseye-core-mm="10"/);
+});
+
 

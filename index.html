@@ -265,6 +265,80 @@
           </div>
           <p class="sensor-status-line" id="sensorStatusLine" aria-live="polite">OIS: Standby · Gyro: Ready · POI: Auto Chest</p>
         </div>
+
+        <!-- Optical Skin-Marker Tracking (Black Dot / Bullseye + 4x4 AprilTag Fiducial 6-DoF) -->
+        <div class="marker-box" id="markerBox">
+          <div class="marker-head-row">
+            <span class="row-label">Skin Marker</span>
+            <div class="mini-seg" id="markerModeSeg" role="group" aria-label="Optical skin marker tracking mode">
+              <button type="button" data-marker="none" aria-pressed="true">None</button>
+              <button type="button" data-marker="dot" aria-pressed="false">Dot / Bullseye</button>
+              <button type="button" data-marker="fiducial" aria-pressed="false">AprilTag (3D)</button>
+            </div>
+          </div>
+
+          <!-- Round Black Dot / Concentric Bullseye Controls -->
+          <div class="marker-subpanel" id="markerDotPanel" hidden>
+            <div class="marker-compact-row">
+              <label for="dotAnchorRole">Dot 1 Placed On</label>
+              <select id="dotAnchorRole">
+                <option value="sn">Suprasternal Notch (SN)</option>
+                <option value="louis">Angle of Louis (2nd Rib)</option>
+                <option value="custom">Custom Ref Point (e.g. Nipple)</option>
+              </select>
+            </div>
+            <div class="marker-dual-num">
+              <label class="marker-num-field" for="dotSizeMm">
+                <span>Dot Core</span>
+                <div class="num-input-wrap compact">
+                  <input id="dotSizeMm" type="number" min="5" max="40" step="1" value="10">
+                  <span>mm</span>
+                </div>
+              </label>
+              <label class="marker-num-field" for="dotSpacingCm">
+                <span>2-Dot Dist</span>
+                <div class="num-input-wrap compact">
+                  <input id="dotSpacingCm" type="number" min="0" max="30" step="0.5" value="0">
+                  <span>cm</span>
+                </div>
+              </label>
+            </div>
+            <label class="ck"><input type="checkbox" id="L_autoBullseye"><i class="dot dot-ok" aria-hidden="true"></i>Auto-detect Bullseye (Black + White Ring)</label>
+            <div class="poi-btn-row">
+              <button type="button" class="chip-btn" id="btnTapDot1" aria-pressed="false">Tap Dot 1</button>
+              <button type="button" class="chip-btn" id="btnTapDot2" aria-pressed="false">Tap Dot 2 (Xiph)</button>
+              <button type="button" class="chip-btn" id="btnClearDots" hidden>Clear</button>
+            </div>
+          </div>
+
+          <!-- 4x4 Clinical Fiducial (AprilTag) 6-DoF Controls -->
+          <div class="marker-subpanel" id="markerTagPanel" hidden>
+            <div class="marker-compact-row">
+              <label for="tag0Anchor">Tag #0 Placed On</label>
+              <select id="tag0Anchor">
+                <option value="louis">Angle of Louis (2nd Rib)</option>
+                <option value="sn">Suprasternal Notch (SN)</option>
+              </select>
+            </div>
+            <div class="marker-compact-row">
+              <label for="tagSizeMm">Printed Tag Size</label>
+              <select id="tagSizeMm">
+                <option value="30" selected>30 mm (Recommended)</option>
+                <option value="25">25 mm (Compact)</option>
+                <option value="40">40 mm (Long Range)</option>
+              </select>
+            </div>
+            <p class="marker-legend">
+              <strong>#0</strong> Upper Sternum · <strong>#1</strong> Xiphoid (opt.) · <strong>#2</strong> Left Side 90°
+            </p>
+          </div>
+
+          <div class="marker-sheet-row" id="markerSheetRow" hidden>
+            <button type="button" class="chip-btn chip-btn-accent" id="btnPrintStickers">Print 1:1 Sticker Sheet</button>
+            <button type="button" class="chip-btn" id="btnDownloadStickers">SVG</button>
+          </div>
+          <p class="sensor-status-line" id="markerStatusLine" hidden aria-live="polite">Marker: Standby</p>
+        </div>
       </section>
 
       <!-- 3. Collapsible Secondary Reference & Calibration Accordions -->
@@ -573,6 +647,7 @@
                 <option value="height">Patient Height (cm)</option>
                 <option value="shoulder">Measured Shoulder Width (cm)</option>
                 <option value="object">2-Point Reference Object (Card / Ruler)</option>
+                <option value="marker">Skin Marker Scale (Auto cm)</option>
               </select>
             </div>
 

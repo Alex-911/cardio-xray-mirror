@@ -925,6 +925,45 @@ export class GuideCaptureController {
       pt: projScaled(item.localVecArr || item.lead.pos),
     }));
 
+    const markerCalibRaw = ctx.markerCalib || null;
+    const scaleStagePt = p => (p ? { x: p.x * ptScaleX, y: p.y * ptScaleY } : null);
+    const markerCalib = markerCalibRaw ? {
+      pxPerCm: markerCalibRaw.pxPerCm ? markerCalibRaw.pxPerCm * ((ptScaleX + ptScaleY) * 0.5) : 0,
+      label: markerCalibRaw.label || "Skin Marker",
+      snPt: scaleStagePt(markerCalibRaw.snPt),
+      xiphPt: scaleStagePt(markerCalibRaw.xiphPt),
+      customRefPt: scaleStagePt(markerCalibRaw.customRefPt),
+      customRefLabel: markerCalibRaw.customRefLabel || null,
+    } : null;
+
+    let initCustomSn = { ...snPt };
+    let initCustomXiph = { ...xiphPt };
+    let initAnchorsAdjusted = false;
+    if (markerCalib && angleKey !== "side") {
+      if (markerCalib.snPt && markerCalib.xiphPt) {
+        if (Math.hypot(markerCalib.xiphPt.x - markerCalib.snPt.x, markerCalib.xiphPt.y - markerCalib.snPt.y) >= 20) {
+          initCustomSn = markerCalib.snPt;
+          initCustomXiph = markerCalib.xiphPt;
+          initAnchorsAdjusted = true;
+        }
+      } else if (markerCalib.snPt) {
+        const dx = markerCalib.snPt.x - snPt.x;
+        const dy = markerCalib.snPt.y - snPt.y;
+        initCustomSn = markerCalib.snPt;
+        initCustomXiph = { x: xiphPt.x + dx, y: xiphPt.y + dy };
+        initAnchorsAdjusted = Math.hypot(dx, dy) > 1.5;
+      }
+    }
+
+    let initCustomRef = null;
+    if (markerCalib && markerCalib.customRefPt) {
+      initCustomRef = {
+        x: markerCalib.customRefPt.x,
+        y: markerCalib.customRefPt.y,
+        label: markerCalib.customRefLabel || this.customRefLabel || "Skin Dot Ref",
+      };
+    }
+
     const slot = {
       angleKey,
       width: capW,
@@ -955,12 +994,13 @@ export class GuideCaptureController {
       malTop,
       malBot,
       leads: capturedLeads,
-      customSn: { ...snPt },
-      customXiph: { ...xiphPt },
-      anchorsAdjusted: false,
+      customSn: initCustomSn,
+      customXiph: initCustomXiph,
+      anchorsAdjusted: initAnchorsAdjusted,
+      markerCalib,
       measurements: [],
       calibSegment: null,
-      customRef: null,
+      customRef: initCustomRef,
     };
 
     this.angles[angleKey] = slot;
@@ -974,11 +1014,18 @@ export class GuideCaptureController {
     this.onVerifyCallback = ctx.onVerify || null;
 
     const firstCapture = this.getCapturedAngleKeys().length === 0;
-    this.captureSlot(ctx, angleKey);
+    const slot = this.captureSlot(ctx, angleKey);
     if (firstCapture) {
       this.placedIds = new Set();
       this.focusedLeadId = "V1";
       this.activeTool = "anchor";
+    }
+    if (slot.markerCalib && slot.markerCalib.pxPerCm > 0.5) {
+      this.calMode = "marker";
+    }
+    if (slot.customRef) {
+      this.refOrigin = "custom";
+      if (slot.customRef.label) this.customRefLabel = slot.customRef.label;
     }
     if (this.btnVerifyOverlay) {
       this.btnVerifyOverlay.hidden = ctx.mode !== "live";
@@ -1022,6 +1069,8 @@ export class GuideCaptureController {
       shoulderCm: this.shoulderCm,
       refObjCm: this.refObjCm,
       calibSegmentPx,
+      markerPxPerCm: snap.markerCalib ? snap.markerCalib.pxPerCm : 0,
+      markerLabel: snap.markerCalib ? snap.markerCalib.label : "",
       rawPxPerModelCm: snap.rawPxPerModelCm,
       scaleX: snap.scaleX,
       scaleY: snap.scaleY,

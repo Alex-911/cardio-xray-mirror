@@ -4,11 +4,22 @@ import { TorsoStabilizer, DeviceSensorStabilizer, requestHardwareCameraOIS } fro
 import { GuideCaptureController } from "./src/guide_capture.js";
 import {
   ANGLE_SPECS,
+  SUPRASTERNAL_NOTCH_LOCAL,
+  STERNAL_ANGLE_LOCAL,
+  XIPHOID_LOCAL,
+  MAL_TOP_LOCAL,
   getProtocolSpec,
   getOrderedLeadsForProtocol,
   getClinicalLeadGuidance,
   evaluateCaptureReadiness,
 } from "./src/placement.js";
+import {
+  rgbaToGray,
+  detectFiducialMarkers,
+  RoundDotTracker,
+  computeDotScalePxPerCm,
+} from "./src/marker_tracker.js";
+import { printStickerSheet, downloadStickerSheetSvg } from "./src/sticker_sheet.js";
 
 const $ = id => document.getElementById(id);
 
@@ -49,6 +60,13 @@ const DEFAULTS = {
   zoomLock: 1.22,       // POI stabilization zoom headroom (1.06 .. 1.70)
   autoCapture: false,   // Auto-capture once torso, angle, and steadiness all lock for 1.5s
   smooth: 1.0,          // Stabilizer strength (0.4 .. 1.6)
+  markerMode: "none",   // "none" | "dot" (black dot / bullseye) | "fiducial" (4x4 AprilTag 6-DoF)
+  dotAnchorRole: "sn",  // "sn" | "louis" | "custom"
+  dotSizeMm: 10,        // Black dot core diameter (mm): 10mm for printed 20mm bullseye, 15-20mm for store dots
+  dotSpacingCm: 0,      // Optional 2-dot distance (cm); 0 = auto SN-Xiphoid
+  autoBullseye: true,   // Auto-detect black-on-white bullseye stickers without tapping
+  tag0Anchor: "louis",  // "louis" (Angle of Louis 2nd rib) | "sn" (Suprasternal Notch)
+  tagSizeMm: 30,        // Printed 4x4 fiducial tag size (mm): 30 | 25 | 40
   ecgMode: "12-std",    // "12-std" (6 chest + distal limbs) | "10-torso" (Mason-Likar) | "8-torso"
   sex: "male",          // "male" | "female" (adjusts anthropometrics + inframammary V4-V6 cue)
   colorStd: "aha",      // "aha" | "iec"
@@ -106,12 +124,25 @@ let poseTracker = null;
 let handTracker = null;
 let handLoading = false;
 
-// Stabilization, Hardware OIS, Phone IMU Gyro, Freeze Frame & Multi-Angle Blueprint Studio
+// Stabilization, Hardware OIS, Phone IMU Gyro, Optical Skin Markers & Multi-Angle Blueprint Studio
 const stabilizer = new TorsoStabilizer();
 stabilizer.initFilters(S.smooth || 1.0);
 const sensorStabilizer = new DeviceSensorStabilizer();
+const dotTracker = new RoundDotTracker();
+const markerCanvas = document.createElement("canvas");
+const markerCtx = markerCanvas.getContext("2d", { willReadFrequently: true });
 let oisInfo = { supported: false, applied: false, label: "Standby" };
 let pickingPoi = false;
+let pickingDotSlot = null; // "primary" | "secondary" | null
+let lastMarkerFrame = { gray: null, w: 0, h: 0 };
+let markerState = {
+  tags: [],
+  dots: { primary: null, secondary: null },
+  opticalPoi: null,
+  pxPerCm: 0,
+  scaleLabel: "",
+  trackingSource: "pose", // "pose" | "fiducial" | "hybrid_tag" | "hybrid_dot"
+};
 let pendingAngleKey = null; // "front" | "oblique" | "side" | null
 let guideCapture = null;
 let isFrozen = false;
@@ -231,11 +262,13 @@ function updateSensorStatusLine() {
             : "Tap Toggle to Arm";
   const poiStr = pickingPoi
     ? "Tap Chest Now…"
-    : stabilizer.customPoiRel
-      ? `Custom Lock (${getEffectiveStabilizerZoom().toFixed(2)}×)`
-      : S.poiLock
-        ? `Auto Chest (${getEffectiveStabilizerZoom().toFixed(2)}×)`
-        : "Baseline";
+    : markerState.opticalPoi
+      ? `Optical Sticker (${getEffectiveStabilizerZoom().toFixed(2)}×)`
+      : stabilizer.customPoiRel
+        ? `Custom Lock (${getEffectiveStabilizerZoom().toFixed(2)}×)`
+        : S.poiLock
+          ? `Auto Chest (${getEffectiveStabilizerZoom().toFixed(2)}×)`
+          : "Baseline";
   el.textContent = `OIS: ${oisStr} · Gyro: ${gyroStr} · POI: ${poiStr}`;
 
   const pickBtn = $("btnPickPoi");
@@ -245,6 +278,77 @@ function updateSensorStatusLine() {
     pickBtn.textContent = pickingPoi ? "Tap on Chest Now…" : "Tap Chest to Lock POI";
   }
   if (resetBtn) resetBtn.hidden = !stabilizer.customPoiRel;
+  updateMarkerStatusLine();
+}
+
+function updateMarkerStatusLine() {
+  const el = $("markerStatusLine");
+  if (!el) return;
+  const activeMode = S.markerMode || "none";
+  el.hidden = activeMode === "none";
+
+  const tap1 = $("btnTapDot1");
+  const tap2 = $("btnTapDot2");
+  const clrBtn = $("btnClearDots");
+  const hasAnyDot = Boolean(markerState.dots.primary || markerState.dots.secondary);
+  if (tap1) {
+    tap1.setAttribute("aria-pressed", String(pickingDotSlot === "primary"));
+    tap1.textContent = pickingDotSlot === "primary"
+      ? "Tap Dot 1 Now…"
+      : markerState.dots.primary
+        ? "✓ Dot 1 Locked"
+        : "Tap Dot 1";
+  }
+  if (tap2) {
+    tap2.setAttribute("aria-pressed", String(pickingDotSlot === "secondary"));
+    tap2.textContent = pickingDotSlot === "secondary"
+      ? "Tap Dot 2 Now…"
+      : markerState.dots.secondary
+        ? "✓ Dot 2 Locked"
+        : "Tap Dot 2 (Xiph)";
+  }
+  if (clrBtn) clrBtn.hidden = !hasAnyDot;
+
+  if (activeMode === "none") return;
+
+  if (mode === "idle" || mode === "demo") {
+    el.textContent = activeMode === "fiducial"
+      ? `AprilTag Ready (${S.tagSizeMm} mm) · Preview sticker positions on 3D Demo or print 1:1 sheet`
+      : `Dot / Bullseye Ready (${S.dotSizeMm} mm core) · Start camera or scan photo to lock`;
+    return;
+  }
+
+  if (activeMode === "fiducial") {
+    if (markerState.tags.length > 0) {
+      const ids = markerState.tags.map(t => `#${t.id}`).join(", ");
+      const pxStr = markerState.pxPerCm > 0 ? ` · ${markerState.pxPerCm.toFixed(1)} px/cm` : "";
+      const tag0 = markerState.tags.find(t => t.id === 0) || markerState.tags[0];
+      const yawStr = tag0?.pose ? ` · Yaw ${Math.round(tag0.pose.yawDeg)}°` : "";
+      el.textContent = `6-DoF Lock: Tag ${ids}${pxStr}${yawStr}`;
+    } else {
+      el.textContent = `Scanning for ${S.tagSizeMm} mm AprilTag (#0 Sternum / #1 Xiph / #2 Side)…`;
+    }
+    return;
+  }
+
+  // Round Dot / Bullseye mode
+  const d1 = markerState.dots.primary;
+  const d2 = markerState.dots.secondary;
+  if (pickingDotSlot) {
+    el.textContent = pickingDotSlot === "primary"
+      ? "Tap directly on black dot / bullseye #1 on the chest…"
+      : "Tap directly on black dot / bullseye #2 (lower sternum / Xiphoid)…";
+  } else if (d1) {
+    const kind = d1.isBullseye ? "Bullseye" : "Black Dot";
+    const pxStr = markerState.pxPerCm > 0 ? ` · ${markerState.pxPerCm.toFixed(1)} px/cm` : "";
+    el.textContent = d2
+      ? `2-Dot Lock (${kind})${pxStr} · Auto Sternum`
+      : `Dot 1 Lock (${kind})${pxStr}`;
+  } else {
+    el.textContent = S.autoBullseye
+      ? "Auto-scanning chest for Bullseye ring, or tap 'Tap Dot 1' for a plain black dot"
+      : "Click 'Tap Dot 1' and tap the black dot sticker on the patient's chest";
+  }
 }
 
 function updateCaptureAndStabilityUI(nowMs = performance.now()) {
@@ -442,7 +546,7 @@ function syncSliderCSS(el) {
 // ------------------------------ UI Sync & Bindings ------------------------------
 const LAYER_CHECKS = [
   "heart", "lungs", "ribcage", "spine", "outline", "labels",
-  "ecg", "ecgLabels", "ecgStrip", "verifyOnly", "stabilize", "poiLock", "gyro", "autoCapture",
+  "ecg", "ecgLabels", "ecgStrip", "verifyOnly", "stabilize", "poiLock", "gyro", "autoCapture", "autoBullseye",
 ];
 const SLIDER_KEYS = ["zoomLock", "smooth", "bpm", "rpm", "bright", "real", "feather", "cut", "fs", "fw", "fh", "fd", "fx", "fy", "fz", "froll"];
 
@@ -578,6 +682,17 @@ function syncUI() {
   for (const b of document.querySelectorAll("[data-std]")) b.setAttribute("aria-pressed", String(b.dataset.std === S.colorStd));
   for (const b of document.querySelectorAll("[data-posture]")) b.setAttribute("aria-pressed", String(b.dataset.posture === S.posture));
   for (const b of document.querySelectorAll("[data-cam]")) b.setAttribute("aria-pressed", String(b.dataset.cam === S.camera));
+  for (const b of document.querySelectorAll("[data-marker]")) b.setAttribute("aria-pressed", String(b.dataset.marker === S.markerMode));
+
+  // Optical Skin Marker subpanels
+  if ($("markerDotPanel")) $("markerDotPanel").hidden = S.markerMode !== "dot";
+  if ($("markerTagPanel")) $("markerTagPanel").hidden = S.markerMode !== "fiducial";
+  if ($("markerSheetRow")) $("markerSheetRow").hidden = S.markerMode === "none";
+  if ($("dotAnchorRole")) $("dotAnchorRole").value = S.dotAnchorRole || "sn";
+  if ($("dotSizeMm")) $("dotSizeMm").value = String(S.dotSizeMm || 10);
+  if ($("dotSpacingCm")) $("dotSpacingCm").value = String(S.dotSpacingCm || 0);
+  if ($("tag0Anchor")) $("tag0Anchor").value = S.tag0Anchor || "louis";
+  if ($("tagSizeMm")) $("tagSizeMm").value = String(S.tagSizeMm || 30);
 
   const proto = getProtocolSpec(S.ecgMode);
   $("leadCountBadge").textContent = proto.badge;
@@ -677,6 +792,119 @@ function bindEvents() {
       saveSettings();
       syncUI();
       if (mode === "live") startLiveCamera();
+    });
+  }
+
+  for (const b of document.querySelectorAll("[data-marker]")) {
+    b.addEventListener("click", () => {
+      const next = b.dataset.marker;
+      if (S.markerMode === next) return;
+      S.markerMode = next;
+      pickingDotSlot = null;
+      resetMarkerState();
+      saveSettings();
+      syncUI();
+      if (next === "fiducial") {
+        setStatus(`AprilTag (3D) mode active (${S.tagSizeMm} mm) — stick Tag #0 flat on the sternum or print the 1:1 sticker sheet.`, "ok");
+      } else if (next === "dot") {
+        setStatus("Dot / Bullseye mode active — auto-locks white-ring bullseyes or click 'Tap Dot 1' to lock a matte black dot.", "ok");
+      }
+    });
+  }
+
+  if ($("dotAnchorRole")) {
+    $("dotAnchorRole").addEventListener("change", e => {
+      S.dotAnchorRole = e.target.value;
+      saveSettings();
+      syncUI();
+    });
+  }
+
+  if ($("dotSizeMm")) {
+    $("dotSizeMm").addEventListener("input", e => {
+      const v = parseFloat(e.target.value);
+      if (v >= 5 && v <= 40) { S.dotSizeMm = v; saveSettings(); photoPoseDirty = true; }
+    });
+  }
+
+  if ($("dotSpacingCm")) {
+    $("dotSpacingCm").addEventListener("input", e => {
+      const v = parseFloat(e.target.value);
+      if (v >= 0 && v <= 30) { S.dotSpacingCm = v; saveSettings(); photoPoseDirty = true; }
+    });
+  }
+
+  if ($("tag0Anchor")) {
+    $("tag0Anchor").addEventListener("change", e => {
+      S.tag0Anchor = e.target.value;
+      saveSettings();
+      syncUI();
+    });
+  }
+
+  if ($("tagSizeMm")) {
+    $("tagSizeMm").addEventListener("change", e => {
+      S.tagSizeMm = parseFloat(e.target.value) || 30;
+      saveSettings();
+      syncUI();
+    });
+  }
+
+  if ($("btnTapDot1")) {
+    $("btnTapDot1").addEventListener("click", () => {
+      if (mode !== "live" && mode !== "photo") {
+        setStatus("Start Patient Camera or scan a chest photo before tapping Dot 1.", "warn");
+        return;
+      }
+      S.markerMode = "dot";
+      pickingPoi = false;
+      pickingDotSlot = pickingDotSlot === "primary" ? null : "primary";
+      saveSettings();
+      syncUI();
+      if (pickingDotSlot) setStatus("Tap directly on black dot / bullseye sticker #1 on the chest.", "ok");
+    });
+  }
+
+  if ($("btnTapDot2")) {
+    $("btnTapDot2").addEventListener("click", () => {
+      if (mode !== "live" && mode !== "photo") {
+        setStatus("Start Patient Camera or scan a chest photo before tapping Dot 2.", "warn");
+        return;
+      }
+      S.markerMode = "dot";
+      pickingPoi = false;
+      pickingDotSlot = pickingDotSlot === "secondary" ? null : "secondary";
+      saveSettings();
+      syncUI();
+      if (pickingDotSlot) setStatus("Tap directly on black dot / bullseye sticker #2 (Xiphoid / lower sternum).", "ok");
+    });
+  }
+
+  if ($("btnClearDots")) {
+    $("btnClearDots").addEventListener("click", () => {
+      pickingDotSlot = null;
+      dotTracker.reset();
+      markerState.dots = { primary: null, secondary: null };
+      markerState.opticalPoi = null;
+      markerState.pxPerCm = 0;
+      markerState.scaleLabel = "";
+      photoPoseDirty = true;
+      syncUI();
+      setStatus("Cleared locked skin dots.", "ok");
+    });
+  }
+
+  if ($("btnPrintStickers")) {
+    $("btnPrintStickers").addEventListener("click", () => {
+      printStickerSheet();
+      setStatus("Opened 1:1 true-scale sticker sheet — print at 100% Actual Size and verify the 10 cm bar.", "ok");
+    });
+  }
+
+  if ($("btnDownloadStickers")) {
+    $("btnDownloadStickers").addEventListener("click", () => {
+      downloadStickerSheetSvg();
+      setStatus("Downloaded cardio-xray-1to1-skin-stickers.svg (true millimeter scale for A4 / US Letter).", "ok");
     });
   }
 
@@ -886,6 +1114,48 @@ function bindEvents() {
   stage.addEventListener("pointerup", e => {
     if (orbit.dragging && !orbit.moved && mode !== "idle") {
       const pt = stagePointerPos(e);
+
+      // If user clicked "Tap Dot 1" or "Tap Dot 2", lock optical dot tracker onto tapped skin sticker
+      if (pickingDotSlot && (mode === "live" || mode === "photo")) {
+        const rawNormX = isMirrored() ? (1 - pt.x / Math.max(1, W)) : (pt.x / Math.max(1, W));
+        const rawNormY = pt.y / Math.max(1, H);
+        if (!lastMarkerFrame.gray) {
+          if (mode === "photo" && photoStage && photoStage.naturalWidth > 0) {
+            extractStageGrayFrame(photoStage, photoStage.naturalWidth, photoStage.naturalHeight);
+          } else if (mode === "live" && video && video.videoWidth > 0) {
+            extractStageGrayFrame(video, video.videoWidth, video.videoHeight);
+          }
+        }
+        const locked = lastMarkerFrame.gray
+          ? dotTracker.lockAtNormalizedPoint(pickingDotSlot, lastMarkerFrame.gray, lastMarkerFrame.w, lastMarkerFrame.h, rawNormX, rawNormY, performance.now())
+          : null;
+        if (locked) {
+          const slotLabel = pickingDotSlot === "primary" ? "Dot 1" : "Dot 2";
+          pickingDotSlot = null;
+          markerState.dots = { primary: dotTracker.slots.primary, secondary: dotTracker.slots.secondary };
+          markerState.opticalPoi = dotTracker.slots.primary ? { x: dotTracker.slots.primary.x, y: dotTracker.slots.primary.y } : null;
+          const sc = computeDotScalePxPerCm({
+            primary: markerState.dots.primary,
+            secondary: markerState.dots.secondary,
+            stageW: W,
+            stageH: H,
+            dotSizeMm: S.dotSizeMm,
+            dotSpacingCm: S.dotSpacingCm,
+          });
+          markerState.pxPerCm = sc.pxPerCm;
+          markerState.scaleLabel = sc.sourceLabel;
+          photoPoseDirty = true;
+          syncUI();
+          setStatus(
+            `${slotLabel} locked (${locked.isBullseye ? "Bullseye" : "Black Dot"}${sc.pxPerCm > 0 ? ` · ${sc.pxPerCm.toFixed(1)} px/cm` : ""}).`,
+            "ok"
+          );
+        } else {
+          setStatus("No dark dot sticker found right there — tap directly on the center of the matte black dot.", "warn");
+        }
+        orbit.dragging = false;
+        return;
+      }
 
       // If user clicked "Tap Chest to Lock POI", anchor POI tracker to this exact chest coordinate
       if (pickingPoi && mode === "live" && lastPoseLms) {
@@ -1493,6 +1763,487 @@ function updateTorsoFromPose(lms, worldLms, opts = {}) {
   return true;
 }
 
+// ------------------------------ Optical Skin-Marker Pipeline (AprilTag 6-DoF + Dot / Bullseye) ------------------------------
+function resetMarkerState() {
+  dotTracker.reset();
+  pickingDotSlot = null;
+  lastMarkerFrame = { gray: null, w: 0, h: 0 };
+  markerState = {
+    tags: [],
+    dots: { primary: null, secondary: null },
+    opticalPoi: null,
+    pxPerCm: 0,
+    scaleLabel: "",
+    trackingSource: "pose",
+  };
+}
+
+/**
+ * Draw current video or photo source using the exact CSS object-fit: cover crop
+ * into a downscaled analysis buffer (max 560 px) whose normalized [0..1] coords match #stage 1:1.
+ */
+function extractStageGrayFrame(source, srcW, srcH) {
+  if (!source || !srcW || !srcH || !W || !H) return null;
+  const maxDim = 560;
+  const scale = Math.min(1, maxDim / Math.max(W, H));
+  const mw = Math.max(160, Math.round(W * scale));
+  const mh = Math.max(120, Math.round(H * scale));
+  if (markerCanvas.width !== mw || markerCanvas.height !== mh) {
+    markerCanvas.width = mw;
+    markerCanvas.height = mh;
+  }
+
+  const srcAr = srcW / srcH;
+  const dstAr = mw / mh;
+  let sx = 0, sy = 0, sw = srcW, sh = srcH;
+  if (srcAr > dstAr) {
+    sw = srcH * dstAr;
+    sx = (srcW - sw) * 0.5;
+  } else {
+    sh = srcW / dstAr;
+    sy = (srcH - sh) * 0.5;
+  }
+
+  markerCtx.drawImage(source, sx, sy, sw, sh, 0, 0, mw, mh);
+  const imgData = markerCtx.getImageData(0, 0, mw, mh);
+  const gray = rgbaToGray(imgData.data, mw, mh);
+  lastMarkerFrame = { gray, w: mw, h: mh };
+  return lastMarkerFrame;
+}
+
+function processOpticalMarkers(source, srcW, srcH, nowMs, poseLms) {
+  if (S.markerMode === "none") {
+    markerState.tags = [];
+    markerState.dots = { primary: null, secondary: null };
+    markerState.opticalPoi = null;
+    markerState.pxPerCm = 0;
+    markerState.scaleLabel = "";
+    markerState.trackingSource = "pose";
+    return markerState;
+  }
+
+  const frame = extractStageGrayFrame(source, srcW, srcH);
+  if (!frame) return markerState;
+  const { gray, w, h } = frame;
+  const stageScaleY = H / h;
+
+  if (S.markerMode === "fiducial") {
+    const rawTags = detectFiducialMarkers(gray, w, h, {
+      isGray: true,
+      tagSizeMm: S.tagSizeMm || 30,
+      fovDeg: cam ? cam.fov : 56,
+    });
+    const mapped = rawTags.map(t => ({
+      ...t,
+      normCorners: t.corners.map(([x, y]) => [x / w, y / h]),
+      normCenter: [t.center[0] / w, t.center[1] / h],
+      stagePxPerCm: t.pose ? t.pose.pxPerCm * stageScaleY : 0,
+    }));
+    markerState.tags = mapped;
+    markerState.dots = { primary: null, secondary: null };
+
+    const primaryTag = mapped.find(t => t.id === 0) || mapped.find(t => t.id === 2) || mapped[0] || null;
+    markerState.opticalPoi = primaryTag ? { x: primaryTag.normCenter[0], y: primaryTag.normCenter[1] } : null;
+    markerState.pxPerCm = primaryTag ? primaryTag.stagePxPerCm : 0;
+    markerState.scaleLabel = primaryTag
+      ? `${primaryTag.code} (${S.tagSizeMm || 30} mm)`
+      : "";
+    return markerState;
+  }
+
+  // Round Matte Black Dot / Concentric Bullseye mode
+  markerState.tags = [];
+  let searchBox = null;
+  if (poseLms && poseLms[11] && poseLms[12]) {
+    const shL = poseLms[11], shR = poseLms[12];
+    const minShX = Math.min(shL.x, shR.x);
+    const maxShX = Math.max(shL.x, shR.x);
+    const topY = Math.min(shL.y, shR.y);
+    const sw = Math.max(0.14, maxShX - minShX);
+    const padX = sw * 0.25;
+    searchBox = {
+      x0: Math.max(2, (minShX - padX) * w),
+      x1: Math.min(w - 3, (maxShX + padX) * w),
+      y0: Math.max(2, (topY - sw * 0.38) * h),
+      y1: Math.min(h - 3, (topY + sw * 1.55) * h),
+    };
+  }
+
+  const dots = dotTracker.update(gray, w, h, nowMs, {
+    autoBullseye: !!S.autoBullseye,
+    searchBox,
+  });
+  markerState.dots = dots;
+  markerState.opticalPoi = dots.primary ? { x: dots.primary.x, y: dots.primary.y } : null;
+
+  const sc = computeDotScalePxPerCm({
+    primary: dots.primary,
+    secondary: dots.secondary,
+    stageW: W,
+    stageH: H,
+    dotSizeMm: S.dotSizeMm || 10,
+    dotSpacingCm: S.dotSpacingCm || 0,
+  });
+  markerState.pxPerCm = sc.pxPerCm;
+  markerState.scaleLabel = sc.sourceLabel;
+  return markerState;
+}
+
+/**
+ * Fuse optical skin-marker measurements with (or independently of!) MediaPipe Pose.
+ * - AprilTag #0 (Upper Sternum) or #2 (Left Side 90°) provides direct 6-DoF thorax placement even in tight close-ups!
+ * - Round Dot / Bullseye #1 (+ optional #2) pins the 3D sternum pixel-accurately onto the physical skin dot(s).
+ */
+function applyMarkerPoseOrRefinement(poseOk, opts = {}) {
+  if (!THREE || !META || !torsoGroup || !baseProj || S.markerMode === "none") {
+    markerState.trackingSource = poseOk ? "pose" : "none";
+    return poseOk;
+  }
+
+  const stabOn = S.stabilize && mode === "live" && !opts.instant;
+  const k = Math.max(0.5, Math.min(1.6, S.smooth || 1.0));
+  const posAlpha = opts.instant ? 1 : (stabOn ? 0.34 / k : 0.62);
+  const quatAlpha = opts.instant ? 1 : (stabOn ? 0.30 / k : 0.58);
+
+  if (S.markerMode === "fiducial" && markerState.tags.length > 0) {
+    const tag0 = markerState.tags.find(t => t.id === 0 && t.pose);
+    const tag1 = markerState.tags.find(t => t.id === 1 && t.pose);
+    const tag2 = markerState.tags.find(t => t.id === 2 && t.pose);
+    const driver = tag0 || tag2;
+
+    if (driver && driver.pose) {
+      const [r1, r2, r3] = driver.pose.rotCols;
+      const rotM = new THREE.Matrix4().set(
+        r1[0], r2[0], r3[0], 0,
+        r1[1], r2[1], r3[1], 0,
+        r1[2], r2[2], r3[2], 0,
+        0,     0,     0,     1
+      );
+
+      let anchorLocal;
+      if (driver.id === 2) {
+        // Tag #2 sits on patient's left lateral wall (+X outward) -> rotate tag frame by -90 deg around Y
+        const sideRot = new THREE.Matrix4().makeRotationY(-Math.PI * 0.5);
+        rotM.multiply(sideRot);
+        anchorLocal = [16.57, -5.07, 0.07];
+      } else {
+        anchorLocal = S.tag0Anchor === "sn" ? SUPRASTERNAL_NOTCH_LOCAL : STERNAL_ANGLE_LOCAL;
+      }
+
+      // If both Tag #0 and Tag #1 (Xiphoid) are visible simultaneously, lock exact sternum scale Y!
+      if (tag0 && tag1 && tag0.pose && tag1.pose) {
+        const d01 = Math.hypot(
+          tag1.pose.pos[0] - tag0.pose.pos[0],
+          tag1.pose.pos[1] - tag0.pose.pos[1],
+          tag1.pose.pos[2] - tag0.pose.pos[2]
+        );
+        const modelSpan = Math.max(8, anchorLocal[1] - XIPHOID_LOCAL[1]);
+        const targetY = Math.max(0.72, Math.min(1.35, d01 / modelSpan));
+        torso.autoScaleY = (opts.instant || !torso.found)
+          ? targetY
+          : torso.autoScaleY + (targetY - torso.autoScaleY) * 0.25;
+      } else if (!poseOk) {
+        torso.autoScaleY = 1.0;
+      }
+
+      tmpQ.setFromRotationMatrix(rotM);
+      const localOffset = new THREE.Vector3(anchorLocal[0], anchorLocal[1] * torso.autoScaleY, anchorLocal[2]);
+      localOffset.applyQuaternion(tmpQ);
+      tmpP.fromArray(driver.pose.pos).sub(localOffset);
+
+      if (!torso.found || opts.instant) {
+        torso.pos.copy(tmpP);
+        torso.quat.copy(tmpQ);
+      } else {
+        torso.pos.lerp(tmpP, posAlpha);
+        torso.quat.slerp(tmpQ, quatAlpha);
+      }
+
+      torso.found = true;
+      torso.fitS = 1;
+      torso.fitX = 0;
+      torso.fitY = 0;
+
+      // Derive thorax yaw / pitch / roll from the fused thorax quaternion
+      const thoraxZ = new THREE.Vector3(0, 0, 1).applyQuaternion(torso.quat);
+      const thoraxX = new THREE.Vector3(1, 0, 0).applyQuaternion(torso.quat);
+      torso.yawDeg = (Math.atan2(thoraxZ.x, thoraxZ.z) * 180) / Math.PI;
+      torso.pitchDeg = (Math.atan2(-thoraxZ.y, Math.hypot(thoraxZ.x, thoraxZ.z)) * 180) / Math.PI;
+      torso.rollDeg = (Math.atan2(thoraxX.y, thoraxX.x) * 180) / Math.PI;
+
+      // Exact pinhole camera projection — no screen-space affine shear needed when 6-DoF tag drives pose
+      cam.projectionMatrix.copy(baseProj);
+      cam.projectionMatrixInverse.copy(baseProj).invert();
+
+      tmpS.set(1, torso.autoScaleY, 1);
+      tmpM.compose(torso.pos, torso.quat, tmpS);
+      const flipX = isMirrored() ? -1 : 1;
+      fitM.makeScale(S.fs * S.fw, S.fs * S.fh, S.fs * S.fd).setPosition(flipX * S.fx, S.fy, S.fz);
+      torsoGroup.matrix.copy(tmpM).multiply(fitM);
+      torsoGroup.matrixWorldNeedsUpdate = true;
+      torsoGroup.visible = true;
+      markerState.trackingSource = poseOk ? "hybrid_tag" : "fiducial";
+      return true;
+    }
+  }
+
+  // Round Black Dot / Bullseye hybrid sternum pinning (when Dot 1 is placed on SN or Angle of Louis)
+  if (S.markerMode === "dot" && poseOk && markerState.dots.primary && S.dotAnchorRole !== "custom") {
+    const d1 = markerState.dots.primary;
+    const d2 = markerState.dots.secondary;
+    const anchorLocal = S.dotAnchorRole === "louis" ? STERNAL_ANGLE_LOCAL : SUPRASTERNAL_NOTCH_LOCAL;
+
+    // Project current 3D anchor landmark into unmirrored NDC [-1..1]
+    const p1 = tmpV.fromArray(anchorLocal).applyMatrix4(torsoGroup.matrix).applyMatrix4(cam.projectionMatrix).clone();
+    const q1x = d1.x * 2 - 1;
+    const q1y = 1 - d1.y * 2;
+
+    let dScale = 1.0;
+    let dxNdc = Math.max(-0.28, Math.min(0.28, q1x - p1.x));
+    let dyNdc = Math.max(-0.28, Math.min(0.28, q1y - p1.y));
+
+    if (d2) {
+      const p2 = tmpV.fromArray(XIPHOID_LOCAL).applyMatrix4(torsoGroup.matrix).applyMatrix4(cam.projectionMatrix).clone();
+      const q2x = d2.x * 2 - 1;
+      const q2y = 1 - d2.y * 2;
+      const lenP = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const lenQ = Math.hypot(q2x - q1x, q2y - q1y);
+      if (lenP > 0.04 && lenQ > 0.04) {
+        dScale = Math.max(0.72, Math.min(1.38, lenQ / lenP));
+      }
+      dxNdc = Math.max(-0.35, Math.min(0.35, q1x - p1.x * dScale));
+      dyNdc = Math.max(-0.35, Math.min(0.35, q1y - p1.y * dScale));
+    }
+
+    const pinM = new THREE.Matrix4().set(
+      dScale, 0,      0, dxNdc,
+      0,      dScale, 0, dyNdc,
+      0,      0,      1, 0,
+      0,      0,      0, 1
+    );
+    cam.projectionMatrix.premultiply(pinM);
+    cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+    markerState.trackingSource = "hybrid_dot";
+    return true;
+  }
+
+  markerState.trackingSource = poseOk ? "pose" : "none";
+  return poseOk;
+}
+
+/**
+ * Package active optical marker calibration & physical skin anchors for GuideCaptureController.
+ */
+function buildMarkerCalibrationForCapture() {
+  if (S.markerMode === "none") return null;
+  const toStagePt = (nx, ny) => ({
+    x: (isMirrored() ? (1 - nx) : nx) * W,
+    y: ny * H,
+  });
+
+  if (S.markerMode === "fiducial" && markerState.tags.length > 0) {
+    const tag0 = markerState.tags.find(t => t.id === 0);
+    const tag1 = markerState.tags.find(t => t.id === 1);
+    const snPt = tag0 && S.tag0Anchor === "sn" ? toStagePt(tag0.normCenter[0], tag0.normCenter[1]) : null;
+    const xiphPt = tag1 ? toStagePt(tag1.normCenter[0], tag1.normCenter[1]) : null;
+    return {
+      pxPerCm: markerState.pxPerCm,
+      label: markerState.scaleLabel || `AprilTag (${S.tagSizeMm} mm)`,
+      snPt,
+      xiphPt,
+      customRefPt: null,
+      customRefLabel: null,
+    };
+  }
+
+  if (S.markerMode === "dot" && markerState.dots.primary) {
+    const d1 = markerState.dots.primary;
+    const d2 = markerState.dots.secondary;
+    const p1 = toStagePt(d1.x, d1.y);
+    const p2 = d2 ? toStagePt(d2.x, d2.y) : null;
+    if (S.dotAnchorRole === "custom") {
+      return {
+        pxPerCm: markerState.pxPerCm,
+        label: markerState.scaleLabel || `${d1.isBullseye ? "Bullseye" : "Black Dot"} (${S.dotSizeMm} mm)`,
+        snPt: null,
+        xiphPt: null,
+        customRefPt: p1,
+        customRefLabel: d1.isBullseye ? "Bullseye Skin Dot" : "Black Dot Marker",
+      };
+    }
+    return {
+      pxPerCm: markerState.pxPerCm,
+      label: markerState.scaleLabel || `${d1.isBullseye ? "Bullseye" : "Black Dot"} (${S.dotSizeMm} mm)`,
+      snPt: S.dotAnchorRole === "sn" ? p1 : null,
+      xiphPt: p2,
+      customRefPt: null,
+      customRefLabel: null,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Draw crisp live optical skin-marker overlays (4x4 Fiducial quads + corner IDs,
+ * Round Dot / Bullseye rings, or 3D Demo sticker placement previews).
+ */
+function drawMarkerHudOverlay(g, nowMs) {
+  if (S.markerMode === "none") return;
+
+  // In 3D Practice Demo, show exact sticker placement targets on the 3D chest so staff know where to stick them!
+  if (mode === "demo" && torsoGroup && torsoGroup.visible) {
+    const targets = S.markerMode === "fiducial"
+      ? [
+          { local: S.tag0Anchor === "sn" ? SUPRASTERNAL_NOTCH_LOCAL : STERNAL_ANGLE_LOCAL, label: `STICK TAG #0 (${S.tagSizeMm}mm)`, color: "#38bdf8" },
+          { local: XIPHOID_LOCAL, label: "OPT. TAG #1 (XIPH)", color: "#34d399" },
+          { local: [16.57, -5.07, 0.07], label: "OPT. TAG #2 (SIDE 90°)", color: "#c084fc" },
+        ]
+      : [
+          { local: S.dotAnchorRole === "louis" ? STERNAL_ANGLE_LOCAL : SUPRASTERNAL_NOTCH_LOCAL, label: `STICK DOT 1 (${S.dotSizeMm}mm)`, color: "#4ade80" },
+          { local: XIPHOID_LOCAL, label: "OPT. DOT 2 (XIPH)", color: "#fbbf24" },
+        ];
+
+    g.save();
+    for (const t of targets) {
+      const p = projectLocalToHud(tmpN.fromArray(t.local));
+      g.strokeStyle = t.color;
+      g.lineWidth = 1.6;
+      g.setLineDash([4, 3]);
+      if (S.markerMode === "fiducial") {
+        g.strokeRect(p.x - 14, p.y - 14, 28, 28);
+      } else {
+        g.beginPath();
+        g.arc(p.x, p.y, 11, 0, Math.PI * 2);
+        g.stroke();
+      }
+      g.setLineDash([]);
+      g.font = '700 9.5px "JetBrains Mono", ui-monospace, monospace';
+      const tw = g.measureText(t.label).width + 10;
+      g.fillStyle = "rgba(6, 11, 20, 0.88)";
+      g.fillRect(p.x - tw * 0.5, p.y - 30, tw, 15);
+      g.strokeStyle = t.color;
+      g.lineWidth = 1;
+      g.strokeRect(p.x - tw * 0.5, p.y - 30, tw, 15);
+      g.fillStyle = t.color;
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText(t.label, p.x, p.y - 22.5);
+    }
+    g.restore();
+    return;
+  }
+
+  if (mode !== "live" && mode !== "photo") return;
+  const toDisp = (nx, ny) => ({
+    x: (isMirrored() ? (1 - nx) : nx) * W,
+    y: ny * H,
+  });
+
+  if (S.markerMode === "fiducial" && markerState.tags.length > 0) {
+    g.save();
+    for (const tag of markerState.tags) {
+      const pts = tag.normCorners.map(([nx, ny]) => toDisp(nx, ny));
+      const c = toDisp(tag.normCenter[0], tag.normCenter[1]);
+      g.strokeStyle = tag.color || "#38bdf8";
+      g.lineWidth = 2.4;
+      g.beginPath();
+      g.moveTo(pts[0].x, pts[0].y);
+      g.lineTo(pts[1].x, pts[1].y);
+      g.lineTo(pts[2].x, pts[2].y);
+      g.lineTo(pts[3].x, pts[3].y);
+      g.closePath();
+      g.stroke();
+
+      // Highlight top edge (TL -> TR) in bright white-cyan to confirm upright orientation
+      g.strokeStyle = "#ffffff";
+      g.lineWidth = 2.8;
+      g.beginPath();
+      g.moveTo(pts[0].x, pts[0].y);
+      g.lineTo(pts[1].x, pts[1].y);
+      g.stroke();
+
+      // Center crosshair
+      g.strokeStyle = tag.color || "#38bdf8";
+      g.lineWidth = 1.6;
+      g.beginPath();
+      g.moveTo(c.x - 7, c.y); g.lineTo(c.x + 7, c.y);
+      g.moveTo(c.x, c.y - 7); g.lineTo(c.x, c.y + 7);
+      g.stroke();
+
+      const lbl = `${tag.code}${tag.stagePxPerCm > 0 ? ` · ${tag.stagePxPerCm.toFixed(1)} px/cm` : ""}`;
+      g.font = '700 10.5px "JetBrains Mono", ui-monospace, monospace';
+      const tw = g.measureText(lbl).width + 12;
+      const ly = Math.min(pts[0].y, pts[1].y) - 14;
+      g.fillStyle = "rgba(5, 10, 18, 0.9)";
+      g.fillRect(c.x - tw * 0.5, ly - 9, tw, 18);
+      g.strokeStyle = tag.color || "#38bdf8";
+      g.lineWidth = 1.3;
+      g.strokeRect(c.x - tw * 0.5, ly - 9, tw, 18);
+      g.fillStyle = "#f8fafc";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText(lbl, c.x, ly);
+    }
+    g.restore();
+    return;
+  }
+
+  if (S.markerMode === "dot") {
+    const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.008);
+    const drawDot = (st, label, color) => {
+      if (!st) return;
+      const c = toDisp(st.x, st.y);
+      const r = Math.max(8, (st.diamNormH * H) * 0.52);
+      g.save();
+      g.strokeStyle = color;
+      g.lineWidth = 2.2;
+      g.beginPath();
+      g.arc(c.x, c.y, r + 3, 0, Math.PI * 2);
+      g.stroke();
+
+      g.globalAlpha = 0.4 + 0.4 * pulse;
+      g.lineWidth = 1.3;
+      g.beginPath();
+      g.arc(c.x, c.y, r + 8 + pulse * 4, 0, Math.PI * 2);
+      g.stroke();
+      g.globalAlpha = 1;
+
+      g.beginPath();
+      g.moveTo(c.x - r - 6, c.y); g.lineTo(c.x - 3, c.y);
+      g.moveTo(c.x + 3, c.y); g.lineTo(c.x + r + 6, c.y);
+      g.moveTo(c.x, c.y - r - 6); g.lineTo(c.x, c.y - 3);
+      g.moveTo(c.x, c.y + 3); g.lineTo(c.x, c.y + r + 6);
+      g.stroke();
+
+      g.font = '700 10px "JetBrains Mono", ui-monospace, monospace';
+      const tw = g.measureText(label).width + 10;
+      const ly = c.y - r - 15;
+      g.fillStyle = "rgba(5, 10, 18, 0.9)";
+      g.fillRect(c.x - tw * 0.5, ly - 8, tw, 16);
+      g.strokeStyle = color;
+      g.lineWidth = 1.2;
+      g.strokeRect(c.x - tw * 0.5, ly - 8, tw, 16);
+      g.fillStyle = "#f8fafc";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText(label, c.x, ly);
+      g.restore();
+    };
+
+    const d1 = markerState.dots.primary;
+    const d2 = markerState.dots.secondary;
+    if (d1) {
+      const roleTag = S.dotAnchorRole === "louis" ? "AoL" : S.dotAnchorRole === "custom" ? "REF" : "SN";
+      const lbl = `DOT 1 (${roleTag})${markerState.pxPerCm > 0 ? ` · ${markerState.pxPerCm.toFixed(1)} px/cm` : ""}`;
+      drawDot(d1, lbl, d1.isBullseye ? "#4ade80" : "#38bdf8");
+    }
+    if (d2) {
+      drawDot(d2, "DOT 2 (XIPH)", "#fbbf24");
+    }
+  }
+}
+
 // ------------------------------ 2D HUD Projection & Collision-Free Callouts ------------------------------
 function projectLocalToHud(localVec) {
   tmpV.copy(localVec).applyMatrix4(torsoGroup.matrix).applyMatrix4(cam.projectionMatrix);
@@ -1518,6 +2269,9 @@ function drawHud(g, lens, handPts, poseLms, nowMs) {
     g.stroke();
   }
 
+  // Optical Skin-Marker Overlay (AprilTag 6-DoF quads / Dot & Bullseye rings / Demo guide)
+  drawMarkerHudOverlay(g, nowMs);
+
   // POI Zoom-Lock Tracker Reticle in Live Mode
   if (mode === "live" && S.stabilize && S.poiLock && stabilizer.activePoi && torso.found) {
     const px = isMirrored() ? (1 - stabilizer.activePoi.x) * W : stabilizer.activePoi.x * W;
@@ -1539,7 +2293,12 @@ function drawHud(g, lens, handPts, poseLms, nowMs) {
     g.fill();
     g.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
     g.textAlign = "center";
-    g.fillText(stabilizer.customPoiRel ? "CUSTOM POI LOCK" : "POI LOCK", px, py - r - 5);
+    const poiLabel = markerState.opticalPoi
+      ? "OPTICAL POI LOCK"
+      : stabilizer.customPoiRel
+        ? "CUSTOM POI LOCK"
+        : "POI LOCK";
+    g.fillText(poiLabel, px, py - r - 5);
     g.restore();
   }
 
@@ -1919,11 +2678,12 @@ function updateTelemetryBox(handPts) {
     ["protocol", `${proto.badge} (${S.colorStd.toUpperCase()}) · ${S.sex === "female" ? "Female" : "Male"}${S.activeLead ? " · " + S.activeLead : ""}`],
     ["overlay", S.verifyOnly ? "Verify Pads Only" : (S.style === "solid" ? "Solid Anatomy" : "X-Ray Anatomy")],
     ["sensors", `${oisInfo.label} · Gyro ${sensorStabilizer.hasData ? "Live" : sensorStabilizer.status}`],
+    ["markers", S.markerMode === "none" ? "Off (Pose Only)" : `${S.markerMode === "fiducial" ? "AprilTag 3D" : "Dot/Bullseye"} · ${markerState.trackingSource}${markerState.pxPerCm > 0 ? ` · ${markerState.pxPerCm.toFixed(1)} px/cm` : ""}`],
   ];
   if (mode === "live" || mode === "photo") {
     if (torso.found) {
       rows.push(
-        ["tracking", torso.hipsVisible ? "Full torso (shoulders + hips)" : "Upper body (shoulders)"],
+        ["tracking", markerState.trackingSource === "fiducial" ? "6-DoF Optical Tag (Close-Up)" : torso.hipsVisible ? "Full torso (shoulders + hips)" : "Upper body (shoulders)"],
         ["stability", mode === "photo" ? "100% (Static Photo)" : isFrozen ? "Frozen Frame" : S.stabilize ? `${Math.round(stabilizer.stability * 100)}% (${S.poiLock ? "POI " + getEffectiveStabilizerZoom().toFixed(2) + "×" : "Anti-Shake"})` : "Off (Raw)"],
         ["distance", `${Math.round(-torso.pos.z)} cm (est.)`],
         ["yaw / pitch", `${Math.round(torso.yawDeg)}° / ${Math.round(torso.pitchDeg)}° (roll ${Math.round(torso.rollDeg)}°)`],
@@ -2101,6 +2861,7 @@ function buildCaptureContext(overrides = {}) {
     anchors: META.anchors,
     landmarks: META.landmarks,
     yawDeg,
+    markerCalib: capMode === "demo" ? null : (overrides.markerCalib !== undefined ? overrides.markerCalib : buildMarkerCalibrationForCapture()),
     onSexChange: nextSex => {
       S.sex = nextSex;
       saveSettings();
@@ -2264,7 +3025,7 @@ async function handleUploadAnglePhoto(angleKey, file) {
   };
 
   try {
-    setStatus(`Analyzing ${ANGLE_SPECS[angleKey].shortLabel} photo with MediaPipe…`);
+    setStatus(`Analyzing ${ANGLE_SPECS[angleKey].shortLabel} photo with MediaPipe & optical markers…`);
     await ensureEngineReady();
     const img = new Image();
     await new Promise((resolve, reject) => {
@@ -2277,14 +3038,20 @@ async function handleUploadAnglePhoto(angleKey, file) {
     const pr = poseTracker.detect(img);
     const rawPose = pr.landmarks && pr.landmarks[0];
     const worldLms = pr.worldLandmarks && pr.worldLandmarks[0];
-    if (!rawPose) {
-      setStatus(`No torso detected in ${ANGLE_SPECS[angleKey].shortLabel} photo. Try a clearer upper-body shot.`, "warn");
-      return;
+    const mapped = rawPose ? mapMediaLandmarksToStage(rawPose, img.naturalWidth, img.naturalHeight) : null;
+
+    if (S.markerMode !== "none") {
+      dotTracker.reset();
+      processOpticalMarkers(img, img.naturalWidth, img.naturalHeight, performance.now(), mapped);
     }
 
-    const mapped = mapMediaLandmarksToStage(rawPose, img.naturalWidth, img.naturalHeight);
     torso.found = false;
-    updateTorsoFromPose(mapped, worldLms, { instant: true });
+    const poseOk = mapped ? updateTorsoFromPose(mapped, worldLms, { instant: true }) : false;
+    const lockedOk = applyMarkerPoseOrRefinement(poseOk, { instant: true });
+    if (!lockedOk) {
+      setStatus(`No torso or skin marker detected in ${ANGLE_SPECS[angleKey].shortLabel} photo. Try a clearer upper-body shot.`, "warn");
+      return;
+    }
 
     const ctx = buildCaptureContext({
       mode: "photo",
@@ -2340,6 +3107,7 @@ function stopSession() {
   if (guideCapture) guideCapture.clearAllAngles();
   pendingAngleKey = null;
   pickingPoi = false;
+  resetMarkerState();
   oisInfo = { supported: false, applied: false, label: "Standby" };
   isFrozen = false;
   frozenPose = null;
@@ -2613,9 +3381,8 @@ async function startLiveCamera() {
       rafId = requestAnimationFrame(tick);
 
       if (isFrozen) {
-        if (frozenPose && frozenPose.lms) {
-          updateTorsoFromPose(frozenPose.lms, frozenPose.worldLms, { instant: true });
-        }
+        const poseOk = Boolean(frozenPose && frozenPose.lms && updateTorsoFromPose(frozenPose.lms, frozenPose.worldLms, { instant: true }));
+        applyMarkerPoseOrRefinement(poseOk, { instant: true });
         applyStageAntiShake(false);
         updateCaptureAndStabilityUI(nowMs);
         renderSceneFrame(nowMs, frozenPose ? frozenPose.lms : null, null);
@@ -2633,6 +3400,10 @@ async function startLiveCamera() {
         const rawPose = pr.landmarks && pr.landmarks[0];
         const worldLms = pr.worldLandmarks && pr.worldLandmarks[0];
         const stagePose = rawPose ? mapMediaLandmarksToStage(rawPose, video.videoWidth, video.videoHeight) : null;
+
+        // Run optical skin-marker detection (AprilTag 4x4 or Black Dot / Bullseye) before stabilizer POI lock
+        processOpticalMarkers(video, video.videoWidth, video.videoHeight, nowMs, stagePose);
+
         const gyroOff = (S.gyro && sensorStabilizer.hasData) ? sensorStabilizer.getOffset(nowMs) : null;
         poseLms = stabilizer.process(stagePose, nowMs, {
           enabled: S.stabilize,
@@ -2640,10 +3411,16 @@ async function startLiveCamera() {
           zoom: getEffectiveStabilizerZoom(),
           gyroOffset: gyroOff,
           mirrored: isMirrored(),
+          opticalPoi: markerState.opticalPoi,
         });
-        if (poseLms && updateTorsoFromPose(poseLms, worldLms)) {
-          lastPoseLms = poseLms;
-          lastWorldLms = worldLms;
+
+        const poseOk = Boolean(poseLms && updateTorsoFromPose(poseLms, worldLms));
+        const fusedOk = applyMarkerPoseOrRefinement(poseOk);
+        if (fusedOk) {
+          if (poseLms) {
+            lastPoseLms = poseLms;
+            lastWorldLms = worldLms;
+          }
           lostAt = 0;
         } else {
           if (!lostAt) lostAt = nowMs;
@@ -2747,9 +3524,8 @@ async function startMediaScan(fileOrUrl) {
         rafId = requestAnimationFrame(tick);
 
         if (isFrozen) {
-          if (frozenPose && frozenPose.lms) {
-            updateTorsoFromPose(frozenPose.lms, frozenPose.worldLms, { instant: true });
-          }
+          const poseOk = Boolean(frozenPose && frozenPose.lms && updateTorsoFromPose(frozenPose.lms, frozenPose.worldLms, { instant: true }));
+          applyMarkerPoseOrRefinement(poseOk, { instant: true });
           applyStageAntiShake(false);
           updateCaptureAndStabilityUI(nowMs);
           renderSceneFrame(nowMs, frozenPose ? frozenPose.lms : null, null);
@@ -2765,20 +3541,33 @@ async function startMediaScan(fileOrUrl) {
           const rawPose = pr.landmarks && pr.landmarks[0];
           const worldLms = pr.worldLandmarks && pr.worldLandmarks[0];
           const stagePose = rawPose ? mapMediaLandmarksToStage(rawPose, video.videoWidth, video.videoHeight) : null;
+
+          processOpticalMarkers(video, video.videoWidth, video.videoHeight, nowMs, stagePose);
+
           poseLms = stabilizer.process(stagePose, nowMs, {
             enabled: S.stabilize,
             poiLock: S.poiLock,
             zoom: getEffectiveStabilizerZoom(),
             mirrored: false,
+            opticalPoi: markerState.opticalPoi,
           });
-          if (poseLms && updateTorsoFromPose(poseLms, worldLms)) {
-            lastPoseLms = poseLms;
-            lastWorldLms = worldLms;
-            say("Video patient scan locked — tap Capture Placement Guide.", "ok");
+          const poseOk = Boolean(poseLms && updateTorsoFromPose(poseLms, worldLms));
+          const fusedOk = applyMarkerPoseOrRefinement(poseOk);
+          if (fusedOk) {
+            if (poseLms) {
+              lastPoseLms = poseLms;
+              lastWorldLms = worldLms;
+            }
+            say(
+              markerState.trackingSource === "fiducial"
+                ? "Optical 6-DoF Tag locked — tap Capture Placement Guide."
+                : "Video patient scan locked — tap Capture Placement Guide.",
+              "ok"
+            );
           } else {
             torso.found = false;
             torsoGroup.visible = false;
-            say("Searching for patient's torso in video…", "warn");
+            say("Searching for patient's torso or skin marker in video…", "warn");
           }
         } catch (err) {
           say("Video tracker error: " + (err?.message || err), "bad");
@@ -2790,7 +3579,7 @@ async function startMediaScan(fileOrUrl) {
       };
       rafId = requestAnimationFrame(tick);
     } else {
-      // Photo scan via MediaPipe PoseLandmarker (IMAGE mode)
+      // Photo scan via MediaPipe PoseLandmarker (IMAGE mode) + Optical Skin Marker analysis
       video.hidden = true;
       photoStage.hidden = false;
       await new Promise((resolve, reject) => {
@@ -2804,7 +3593,7 @@ async function startMediaScan(fileOrUrl) {
       $("stageTopbar").hidden = false;
       mode = "photo";
       $("stageModeBadge").textContent = "Photo · Patient Scan";
-      setStatus("Running on-device MediaPipe 33-point body detection…");
+      setStatus("Running on-device MediaPipe 33-point body & optical marker detection…");
       await loadPoseTracker("IMAGE");
       if (token !== sessionToken) return;
       syncUI();
@@ -2813,11 +3602,6 @@ async function startMediaScan(fileOrUrl) {
       const pr = poseTracker.detect(photoStage);
       const rawPose = pr.landmarks && pr.landmarks[0];
       const worldLms = pr.worldLandmarks && pr.worldLandmarks[0];
-      if (!rawPose) {
-        setStatus("No patient torso detected in photo. Try a clearer front-facing chest photo.", "warn");
-      } else {
-        setStatus("Torso detected — tap Capture Placement Guide to anchor SN & measure.", "ok");
-      }
 
       let cachedPoseLms = null;
       photoPoseDirty = true;
@@ -2828,8 +3612,28 @@ async function startMediaScan(fileOrUrl) {
         if (photoPoseDirty) {
           photoPoseDirty = false;
           cachedPoseLms = rawPose ? mapMediaLandmarksToStage(rawPose, photoStage.naturalWidth, photoStage.naturalHeight) : null;
-          if (cachedPoseLms) updateTorsoFromPose(cachedPoseLms, worldLms, { instant: true });
-          else torsoGroup.visible = false;
+          if (S.markerMode !== "none") {
+            processOpticalMarkers(photoStage, photoStage.naturalWidth, photoStage.naturalHeight, nowMs, cachedPoseLms);
+          } else {
+            markerState.tags = [];
+            markerState.dots = { primary: null, secondary: null };
+            markerState.opticalPoi = null;
+            markerState.pxPerCm = 0;
+            markerState.scaleLabel = "";
+          }
+          const poseOk = cachedPoseLms ? updateTorsoFromPose(cachedPoseLms, worldLms, { instant: true }) : false;
+          const fusedOk = applyMarkerPoseOrRefinement(poseOk, { instant: true });
+          if (!fusedOk) {
+            torso.found = false;
+            torsoGroup.visible = false;
+            setStatus("No patient torso or skin marker detected in photo. Try a clearer chest shot.", "warn");
+          } else if (markerState.trackingSource === "fiducial" || markerState.trackingSource === "hybrid_tag") {
+            setStatus(`AprilTag 6-DoF locked (${markerState.scaleLabel} · ${markerState.pxPerCm.toFixed(1)} px/cm) — tap Capture Placement Guide.`, "ok");
+          } else if (markerState.trackingSource === "hybrid_dot" || (S.markerMode === "dot" && markerState.dots.primary)) {
+            setStatus(`Skin dot locked (${markerState.scaleLabel || "Dot 1"}) — tap Capture Placement Guide.`, "ok");
+          } else {
+            setStatus("Torso detected — tap Capture Placement Guide to anchor SN & measure.", "ok");
+          }
           updateCaptureAndStabilityUI(nowMs);
         }
         renderSceneFrame(nowMs, cachedPoseLms, null);
@@ -2844,6 +3648,20 @@ async function startMediaScan(fileOrUrl) {
 }
 
 // ------------------------------ Boot ------------------------------
+const bootParams = new URLSearchParams(location.search);
+const bootMarker = bootParams.get("marker");
+if (bootMarker === "none" || bootMarker === "dot" || bootMarker === "fiducial") {
+  S.markerMode = bootMarker;
+}
+if (bootParams.get("tagSize")) {
+  const ts = parseFloat(bootParams.get("tagSize"));
+  if (ts >= 15 && ts <= 60) S.tagSizeMm = ts;
+}
+if (bootParams.get("dotSize")) {
+  const ds = parseFloat(bootParams.get("dotSize"));
+  if (ds >= 5 && ds <= 40) S.dotSizeMm = ds;
+}
+
 initGuideCapture();
 bindEvents();
 syncUI();
@@ -2861,7 +3679,6 @@ fetch("./assets/thorax_meta.json")
   .catch(() => { /* loaded on demand */ });
 
 // Support #demo URL hash or ?sample=<url> for instant test/preview launch
-const bootParams = new URLSearchParams(location.search);
 if (bootParams.get("sample")) {
   startMediaScan(bootParams.get("sample"));
 } else if (location.hash === "#demo") {
